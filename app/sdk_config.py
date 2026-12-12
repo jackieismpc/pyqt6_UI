@@ -105,8 +105,10 @@ def default_mvs_root_candidates(system: Optional[str] = None) -> list[str]:
     ]
     if os_key == "darwin":
         raw = [
+            "/Library/Frameworks/MvCameraControl.framework",
             "/Library/MVS_SDK",
             "/Library/MVS",
+            "/Library/Application Support/MVS",
             "/Applications/MVS.app/Contents/Resources/MVS_SDK",
             "/Applications/MVS.app/Contents/Frameworks",
             "/opt/MVS",
@@ -204,9 +206,13 @@ def _find_library_path(
     os_key: str,
     machine: str,
 ) -> Optional[Path]:
-    """定位 MVS Native 动态库文件（dll / so / dylib）。"""
-    lib_name = mvs_library_filename(os_key)
-    if base.is_file() and base.name == lib_name:
+    """定位 MVS Native 动态库文件（dll / so / dylib / macOS Framework）。"""
+    lib_names = [mvs_library_filename(os_key)]
+    if os_key == "darwin":
+        # 新版 macOS MVS SDK（4.7+）以 Framework 形式安装，主二进制名为 MvCameraControl
+        lib_names.extend(["MvCameraControl", "Versions/Current/MvCameraControl"])
+
+    if base.is_file() and base.name in {"MvCameraControl", mvs_library_filename(os_key)}:
         return base
 
     search_roots: list[Path] = []
@@ -222,7 +228,7 @@ def _find_library_path(
                 search_roots.append(ancestor)
 
     if os_key == "darwin":
-        rel_dirs = ["", "lib", "Libraries", "Runtime"]
+        rel_dirs = ["", "lib", "Libraries", "Runtime", "MvCameraControl.framework"]
     elif os_key == "windows":
         rel_dirs = [
             "",
@@ -252,9 +258,16 @@ def _find_library_path(
             if candidate_dir in seen:
                 continue
             seen.add(candidate_dir)
-            lib_file = candidate_dir / lib_name
-            if lib_file.is_file():
-                return lib_file
+            for lib_name in lib_names:
+                lib_file = candidate_dir / lib_name
+                if lib_file.is_file():
+                    return lib_file
+
+    # macOS 系统标准 Framework 兜底
+    if os_key == "darwin":
+        fw_bin = Path("/Library/Frameworks/MvCameraControl.framework/MvCameraControl")
+        if fw_bin.is_file():
+            return fw_bin
 
     # Windows 上 MVS 安装器常把 Runtime DLL 放到 Common Files\MVS\Runtime\Win64_x64
     if os_key == "windows":
@@ -262,7 +275,7 @@ def _find_library_path(
             Path(r"C:\Program Files (x86)\Common Files\MVS\Runtime\Win64_x64"),
             Path(r"C:\Program Files\Common Files\MVS\Runtime\Win64_x64"),
         ):
-            lib_file = common_dir / lib_name
+            lib_file = common_dir / mvs_library_filename(os_key)
             if lib_file.is_file():
                 return lib_file
     return None
@@ -301,19 +314,20 @@ def inspect_mvs_sdk_path(
 
     resolved = path.resolve()
     python_dir = _find_python_dir(resolved, os_key, arch)
-    if python_dir is None:
+    lib_path = _find_library_path(resolved, python_dir, os_key, arch)
+    root_dir = resolved if resolved.is_dir() else resolved.parent
+
+    if python_dir is None and lib_path is None:
         return MVSSdkStatus(
             available=False,
             importable=False,
             source=source,
             os_key=os_key,
             configured_path=str(resolved),
-            resolved_root=str(resolved if resolved.is_dir() else resolved.parent),
-            error="未在指定目录下找到 MvImport/MvCameraControl_class.py，请选择 MVS SDK 根目录或 MvImport 目录。",
+            resolved_root=str(root_dir),
+            error="未在指定目录下找到 MvImport/MvCameraControl_class.py 或 MvCameraControl 动态库，请选择 MVS SDK 根目录或 Framework 目录。",
         )
 
-    lib_path = _find_library_path(resolved, python_dir, os_key, arch)
-    root_dir = resolved if resolved.is_dir() else resolved.parent
     return MVSSdkStatus(
         available=True,
         importable=False,
@@ -321,10 +335,10 @@ def inspect_mvs_sdk_path(
         os_key=os_key,
         configured_path=str(resolved),
         resolved_root=str(root_dir),
-        python_path=str(python_dir),
+        python_path=str(python_dir) if python_dir is not None else None,
         library_dir=str(lib_path.parent) if lib_path is not None else None,
         library_path=str(lib_path) if lib_path is not None else None,
-        error="" if lib_path is not None else f"已找到 Python 绑定，但未找到 {mvs_library_filename(os_key)}（将尝试系统默认库路径）。",
+        error="",
     )
 
 
@@ -529,47 +543,82 @@ def setup_mvs_runtime(
     verify_import: bool = True,
     preload_library: bool = True,
 ) -> MVSSdkStatus:
-    """配置并（可选）验证 MVS SDK Python 模块可导入。"""
+    """配置并（可选）验证 MVS SDK 可用（支持官方 MvImport 绑定与原生 Framework/DLL ctypes 直载）。"""
     status = resolve_mvs_sdk_status(explicit_path, settings_path=settings_path)
-    if not status.available or not status.python_path:
+    if not status.available:
         return status
 
-    _reset_mvs_module_cache(status.python_path)
+    if status.python_path:
+        _reset_mvs_module_cache(status.python_path)
     _prepare_native_library(status, preload_library=preload_library)
 
     if not verify_import:
         return status
 
-    try:
-        importlib.invalidate_caches()
-        import MvCameraControl_class  # type: ignore[import-untyped] # noqa: F401
+    # 优先尝试官方 MvImport Python 绑定
+    if status.python_path:
+        try:
+            importlib.invalidate_caches()
+            import MvCameraControl_class  # type: ignore[import-untyped] # noqa: F401
 
-        return MVSSdkStatus(
-            available=True,
-            importable=True,
-            source=status.source,
-            os_key=status.os_key,
-            configured_path=status.configured_path,
-            resolved_root=status.resolved_root,
-            python_path=status.python_path,
-            library_dir=status.library_dir,
-            library_path=status.library_path,
-            error="",
-        )
-    except (ImportError, OSError) as exc:
-        logger.debug("MVS SDK 导入失败: %s", exc)
-        return MVSSdkStatus(
-            available=True,
-            importable=False,
-            source=status.source,
-            os_key=status.os_key,
-            configured_path=status.configured_path,
-            resolved_root=status.resolved_root,
-            python_path=status.python_path,
-            library_dir=status.library_dir,
-            library_path=status.library_path,
-            error=f"MVS SDK 模块导入失败：{type(exc).__name__}: {exc}",
-        )
+            return MVSSdkStatus(
+                available=True,
+                importable=True,
+                source=status.source,
+                os_key=status.os_key,
+                configured_path=status.configured_path,
+                resolved_root=status.resolved_root,
+                python_path=status.python_path,
+                library_dir=status.library_dir,
+                library_path=status.library_path,
+                error="",
+            )
+        except (ImportError, OSError) as exc:
+            logger.debug("MvCameraControl_class 导入失败，尝试原生 ctypes 直载: %s", exc)
+
+    # 回退原生动态库 / macOS Framework ctypes 直载（如 macOS MVS 4.7+）
+    if status.library_path:
+        try:
+            lib = ctypes.CDLL(status.library_path)
+            if hasattr(lib, "MV_CC_EnumDevices"):
+                return MVSSdkStatus(
+                    available=True,
+                    importable=True,
+                    source=status.source,
+                    os_key=status.os_key,
+                    configured_path=status.configured_path,
+                    resolved_root=status.resolved_root,
+                    python_path=status.python_path,
+                    library_dir=status.library_dir,
+                    library_path=status.library_path,
+                    error="",
+                )
+        except OSError as exc:
+            return MVSSdkStatus(
+                available=True,
+                importable=False,
+                source=status.source,
+                os_key=status.os_key,
+                configured_path=status.configured_path,
+                resolved_root=status.resolved_root,
+                python_path=status.python_path,
+                library_dir=status.library_dir,
+                library_path=status.library_path,
+                error=f"MVS 原生动态库加载失败：{type(exc).__name__}: {exc}",
+            )
+
+    return MVSSdkStatus(
+        available=True,
+        importable=False,
+        source=status.source,
+        os_key=status.os_key,
+        configured_path=status.configured_path,
+        resolved_root=status.resolved_root,
+        python_path=status.python_path,
+        library_dir=status.library_dir,
+        library_path=status.library_path,
+        error="未找到可加载的 MVS Python 绑定或原生动态库。",
+    )
 
 
 def apply_and_save_mvs_sdk_path(

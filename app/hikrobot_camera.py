@@ -42,6 +42,256 @@ class MVSFrame:
     device_timestamp: int = 0
 
 
+def _build_ctypes_mvs_api(library_path: str) -> dict[str, Any]:
+    """内置原生 ctypes 适配层（用于 macOS MvCameraControl.framework 或仅安装 Runtime 的机器）。"""
+    import ctypes
+    from ctypes import (
+        POINTER,
+        Structure,
+        Union,
+        byref,
+        c_bool,
+        c_char_p,
+        c_float,
+        c_int,
+        c_int64,
+        c_ubyte,
+        c_uint,
+        c_uint64,
+        c_ushort,
+        c_void_p,
+        cast,
+    )
+
+    lib = ctypes.CDLL(library_path)
+
+    class _MV_GIGE_DEVICE_INFO(Structure):
+        _fields_ = [
+            ("nIpCfgOption", c_uint),
+            ("nIpCfgCurrent", c_uint),
+            ("nCurrentIp", c_uint),
+            ("nCurrentSubNetMask", c_uint),
+            ("nDefultGateWay", c_uint),
+            ("chManufacturerName", c_ubyte * 32),
+            ("chModelName", c_ubyte * 32),
+            ("chDeviceVersion", c_ubyte * 32),
+            ("chManufacturerSpecificInfo", c_ubyte * 48),
+            ("chSerialNumber", c_ubyte * 16),
+            ("chUserDefinedName", c_ubyte * 16),
+            ("nNetExport", c_uint),
+            ("nReserved", c_uint * 4),
+        ]
+
+    class _MV_USB3_DEVICE_INFO(Structure):
+        _fields_ = [
+            ("CrtlInEndPoint", c_ubyte),
+            ("CrtlOutEndPoint", c_ubyte),
+            ("StreamEndPoint", c_ubyte),
+            ("EventEndPoint", c_ubyte),
+            ("idVendor", c_ushort),
+            ("idProduct", c_ushort),
+            ("nDeviceNumber", c_uint),
+            ("chDeviceGUID", c_ubyte * 64),
+            ("chVendorName", c_ubyte * 64),
+            ("chModelName", c_ubyte * 64),
+            ("chFamilyName", c_ubyte * 64),
+            ("chDeviceVersion", c_ubyte * 64),
+            ("chManufacturerName", c_ubyte * 64),
+            ("chSerialNumber", c_ubyte * 64),
+            ("chUserDefinedName", c_ubyte * 64),
+            ("nbcdUSB", c_uint),
+            ("nDeviceAddress", c_uint),
+            ("nReserved", c_uint * 2),
+        ]
+
+    class _SpecialInfo(Union):
+        _fields_ = [
+            ("stGigEInfo", _MV_GIGE_DEVICE_INFO),
+            ("stUsb3VInfo", _MV_USB3_DEVICE_INFO),
+            ("_pad", c_ubyte * 1024),
+        ]
+
+    class _MV_CC_DEVICE_INFO(Structure):
+        _fields_ = [
+            ("nMajorVer", c_ushort),
+            ("nMinorVer", c_ushort),
+            ("nMacAddrHigh", c_uint),
+            ("nMacAddrLow", c_uint),
+            ("nTLayerType", c_uint),
+            ("nDevTypeInfo", c_uint),
+            ("nReserved", c_uint * 3),
+            ("SpecialInfo", _SpecialInfo),
+        ]
+
+    class _MV_CC_DEVICE_INFO_LIST(Structure):
+        _fields_ = [
+            ("nDeviceNum", c_uint),
+            ("pDeviceInfo", POINTER(_MV_CC_DEVICE_INFO) * 256),
+        ]
+
+    class _MVCC_INTVALUE(Structure):
+        _fields_ = [
+            ("nCurValue", c_uint),
+            ("nMax", c_uint),
+            ("nMin", c_uint),
+            ("nInc", c_uint),
+            ("nReserved", c_uint * 4),
+        ]
+
+    class _MVCC_FLOATVALUE(Structure):
+        _fields_ = [
+            ("fCurValue", c_float),
+            ("fMax", c_float),
+            ("fMin", c_float),
+            ("nReserved", c_uint * 4),
+        ]
+
+    class _MV_FRAME_OUT_INFO_EX(Structure):
+        _fields_ = [
+            ("nWidth", c_ushort),
+            ("nHeight", c_ushort),
+            ("enPixelType", c_int),
+            ("nFrameNum", c_uint),
+            ("nDevTimeStampHigh", c_uint),
+            ("nDevTimeStampLow", c_uint),
+            ("nReserved0", c_uint),
+            ("nHostTimeStamp", c_int64),
+            ("nFrameLen", c_uint),
+            ("nSecondCount", c_uint),
+            ("nCycleCount", c_uint),
+            ("nCycleOffset", c_uint),
+            ("fGain", c_float),
+            ("fExposureTime", c_float),
+            ("nAverageBrightness", c_uint),
+            ("nRed", c_uint),
+            ("nGreen", c_uint),
+            ("nBlue", c_uint),
+            ("nFrameCounter", c_uint),
+            ("nTriggerIndex", c_uint),
+            ("nInput", c_uint),
+            ("nOutput", c_uint),
+            ("nOffsetX", c_ushort),
+            ("nOffsetY", c_ushort),
+            ("nChunkWidth", c_ushort),
+            ("nChunkHeight", c_ushort),
+            ("nLostPacket", c_uint),
+            ("nUnparsedChunkNum", c_uint),
+            ("_unparsed_align", c_int64),
+            ("nExtendWidth", c_uint),
+            ("nExtendHeight", c_uint),
+            ("nFrameLenEx", c_uint64),
+            ("nExtraType", c_uint),
+            ("nSubImageNum", c_uint),
+            ("_subimage_align", c_int64),
+            ("_user_align", c_int64),
+            ("nFirstLineEncoderCount", c_uint),
+            ("nLastLineEncoderCount", c_uint),
+            ("nReserved", c_uint * 24),
+        ]
+
+    class _CtypesMvCamera:
+        def __init__(self) -> None:
+            self.handle = c_void_p()
+
+        @staticmethod
+        def MV_CC_EnumDevices(nTLayerType: int, stDevList: _MV_CC_DEVICE_INFO_LIST) -> int:
+            lib.MV_CC_EnumDevices.argtypes = (c_uint, POINTER(_MV_CC_DEVICE_INFO_LIST))
+            lib.MV_CC_EnumDevices.restype = c_int
+            return int(lib.MV_CC_EnumDevices(c_uint(nTLayerType), byref(stDevList)))
+
+        def MV_CC_CreateHandle(self, stDevInfo: _MV_CC_DEVICE_INFO) -> int:
+            lib.MV_CC_CreateHandle.argtypes = (POINTER(c_void_p), POINTER(_MV_CC_DEVICE_INFO))
+            lib.MV_CC_CreateHandle.restype = c_int
+            return int(lib.MV_CC_CreateHandle(byref(self.handle), byref(stDevInfo)))
+
+        def MV_CC_DestroyHandle(self) -> int:
+            lib.MV_CC_DestroyHandle.argtypes = (c_void_p,)
+            lib.MV_CC_DestroyHandle.restype = c_int
+            return int(lib.MV_CC_DestroyHandle(self.handle))
+
+        def MV_CC_OpenDevice(self, nAccessMode: int = 1, nSwitchoverKey: int = 0) -> int:
+            lib.MV_CC_OpenDevice.argtypes = (c_void_p, c_uint, c_ushort)
+            lib.MV_CC_OpenDevice.restype = c_int
+            return int(lib.MV_CC_OpenDevice(self.handle, c_uint(nAccessMode), c_ushort(nSwitchoverKey)))
+
+        def MV_CC_CloseDevice(self) -> int:
+            lib.MV_CC_CloseDevice.argtypes = (c_void_p,)
+            lib.MV_CC_CloseDevice.restype = c_int
+            return int(lib.MV_CC_CloseDevice(self.handle))
+
+        def MV_CC_StartGrabbing(self) -> int:
+            lib.MV_CC_StartGrabbing.argtypes = (c_void_p,)
+            lib.MV_CC_StartGrabbing.restype = c_int
+            return int(lib.MV_CC_StartGrabbing(self.handle))
+
+        def MV_CC_StopGrabbing(self) -> int:
+            lib.MV_CC_StopGrabbing.argtypes = (c_void_p,)
+            lib.MV_CC_StopGrabbing.restype = c_int
+            return int(lib.MV_CC_StopGrabbing(self.handle))
+
+        def MV_CC_GetOneFrameTimeout(self, pData, nDataSize: int, stFrameInfo: _MV_FRAME_OUT_INFO_EX, nMsec: int) -> int:
+            lib.MV_CC_GetOneFrameTimeout.argtypes = (c_void_p, c_void_p, c_uint, POINTER(_MV_FRAME_OUT_INFO_EX), c_uint)
+            lib.MV_CC_GetOneFrameTimeout.restype = c_int
+            return int(lib.MV_CC_GetOneFrameTimeout(self.handle, pData, c_uint(nDataSize), byref(stFrameInfo), c_uint(nMsec)))
+
+        def MV_CC_SetEnumValueByString(self, key: str, value: str) -> int:
+            lib.MV_CC_SetEnumValueByString.argtypes = (c_void_p, c_char_p, c_char_p)
+            lib.MV_CC_SetEnumValueByString.restype = c_int
+            return int(lib.MV_CC_SetEnumValueByString(self.handle, key.encode("ascii"), value.encode("ascii")))
+
+        def MV_CC_GetIntValue(self, key: str, info: _MVCC_INTVALUE) -> int:
+            lib.MV_CC_GetIntValue.argtypes = (c_void_p, c_char_p, POINTER(_MVCC_INTVALUE))
+            lib.MV_CC_GetIntValue.restype = c_int
+            return int(lib.MV_CC_GetIntValue(self.handle, key.encode("ascii"), byref(info)))
+
+        def MV_CC_SetIntValue(self, key: str, value: int) -> int:
+            lib.MV_CC_SetIntValue.argtypes = (c_void_p, c_char_p, c_uint)
+            lib.MV_CC_SetIntValue.restype = c_int
+            return int(lib.MV_CC_SetIntValue(self.handle, key.encode("ascii"), c_uint(value)))
+
+        def MV_CC_GetFloatValue(self, key: str, info: _MVCC_FLOATVALUE) -> int:
+            lib.MV_CC_GetFloatValue.argtypes = (c_void_p, c_char_p, POINTER(_MVCC_FLOATVALUE))
+            lib.MV_CC_GetFloatValue.restype = c_int
+            return int(lib.MV_CC_GetFloatValue(self.handle, key.encode("ascii"), byref(info)))
+
+        def MV_CC_SetFloatValue(self, key: str, value: float) -> int:
+            lib.MV_CC_SetFloatValue.argtypes = (c_void_p, c_char_p, c_float)
+            lib.MV_CC_SetFloatValue.restype = c_int
+            return int(lib.MV_CC_SetFloatValue(self.handle, key.encode("ascii"), c_float(value)))
+
+        def MV_CC_GetBoolValue(self, key: str, value_ref) -> int:
+            lib.MV_CC_GetBoolValue.argtypes = (c_void_p, c_char_p, POINTER(c_bool))
+            lib.MV_CC_GetBoolValue.restype = c_int
+            return int(lib.MV_CC_GetBoolValue(self.handle, key.encode("ascii"), value_ref))
+
+        def MV_CC_SetBoolValue(self, key: str, value: bool) -> int:
+            lib.MV_CC_SetBoolValue.argtypes = (c_void_p, c_char_p, c_bool)
+            lib.MV_CC_SetBoolValue.restype = c_int
+            return int(lib.MV_CC_SetBoolValue(self.handle, key.encode("ascii"), c_bool(value)))
+
+        def MV_CC_SetCommandValue(self, key: str) -> int:
+            lib.MV_CC_SetCommandValue.argtypes = (c_void_p, c_char_p)
+            lib.MV_CC_SetCommandValue.restype = c_int
+            return int(lib.MV_CC_SetCommandValue(self.handle, key.encode("ascii")))
+
+    return {
+        "MvCamera": _CtypesMvCamera,
+        "MV_ACCESS_Exclusive": 1,
+        "MV_CC_DEVICE_INFO": _MV_CC_DEVICE_INFO,
+        "MV_CC_DEVICE_INFO_LIST": _MV_CC_DEVICE_INFO_LIST,
+        "MV_FRAME_OUT_INFO_EX": _MV_FRAME_OUT_INFO_EX,
+        "MV_GIGE_DEVICE": 0x00000001,
+        "MV_USB_DEVICE": 0x00000004,
+        "MVCC_FLOATVALUE": _MVCC_FLOATVALUE,
+        "MVCC_INTVALUE": _MVCC_INTVALUE,
+        "POINTER": POINTER,
+        "byref": byref,
+        "cast": cast,
+        "c_bool": c_bool,
+        "c_ubyte": c_ubyte,
+    }
+
+
 def _mvs_imports() -> dict[str, Any]:
     if not ensure_mvs_importable():
         status = mvs_sdk_status()
@@ -50,35 +300,41 @@ def _mvs_imports() -> dict[str, Any]:
             f"未找到可用的海康 MVS SDK{detail}。请在「SDK 设置」中指定本地 MVS SDK 目录，"
             "或设置环境变量 CRYSTAL_MVS_SDK_PATH。"
         )
-    from MvCameraControl_class import (  # type: ignore[import-untyped]
-        MV_ACCESS_Exclusive,
-        MV_CC_DEVICE_INFO,
-        MV_CC_DEVICE_INFO_LIST,
-        MV_FRAME_OUT_INFO_EX,
-        MV_GIGE_DEVICE,
-        MV_USB_DEVICE,
-        MVCC_FLOATVALUE,
-        MVCC_INTVALUE,
-        MvCamera,
-    )
-    from ctypes import POINTER, byref, cast, c_bool, c_ubyte
+    try:
+        from MvCameraControl_class import (  # type: ignore[import-untyped]
+            MV_ACCESS_Exclusive,
+            MV_CC_DEVICE_INFO,
+            MV_CC_DEVICE_INFO_LIST,
+            MV_FRAME_OUT_INFO_EX,
+            MV_GIGE_DEVICE,
+            MV_USB_DEVICE,
+            MVCC_FLOATVALUE,
+            MVCC_INTVALUE,
+            MvCamera,
+        )
+        from ctypes import POINTER, byref, cast, c_bool, c_ubyte
 
-    return {
-        "MvCamera": MvCamera,
-        "MV_ACCESS_Exclusive": MV_ACCESS_Exclusive,
-        "MV_CC_DEVICE_INFO": MV_CC_DEVICE_INFO,
-        "MV_CC_DEVICE_INFO_LIST": MV_CC_DEVICE_INFO_LIST,
-        "MV_FRAME_OUT_INFO_EX": MV_FRAME_OUT_INFO_EX,
-        "MV_GIGE_DEVICE": MV_GIGE_DEVICE,
-        "MV_USB_DEVICE": MV_USB_DEVICE,
-        "MVCC_FLOATVALUE": MVCC_FLOATVALUE,
-        "MVCC_INTVALUE": MVCC_INTVALUE,
-        "POINTER": POINTER,
-        "byref": byref,
-        "cast": cast,
-        "c_bool": c_bool,
-        "c_ubyte": c_ubyte,
-    }
+        return {
+            "MvCamera": MvCamera,
+            "MV_ACCESS_Exclusive": MV_ACCESS_Exclusive,
+            "MV_CC_DEVICE_INFO": MV_CC_DEVICE_INFO,
+            "MV_CC_DEVICE_INFO_LIST": MV_CC_DEVICE_INFO_LIST,
+            "MV_FRAME_OUT_INFO_EX": MV_FRAME_OUT_INFO_EX,
+            "MV_GIGE_DEVICE": MV_GIGE_DEVICE,
+            "MV_USB_DEVICE": MV_USB_DEVICE,
+            "MVCC_FLOATVALUE": MVCC_FLOATVALUE,
+            "MVCC_INTVALUE": MVCC_INTVALUE,
+            "POINTER": POINTER,
+            "byref": byref,
+            "cast": cast,
+            "c_bool": c_bool,
+            "c_ubyte": c_ubyte,
+        }
+    except (ImportError, OSError):
+        status = mvs_sdk_status()
+        if status.library_path:
+            return _build_ctypes_mvs_api(status.library_path)
+        raise
 
 
 def _decode_chars(value: Any) -> str:
