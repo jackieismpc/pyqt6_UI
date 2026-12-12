@@ -389,27 +389,62 @@ def enumerate_mvs_devices() -> list[MVSDeviceInfo]:
     return result
 
 
-def _pixel_to_bgr(raw: Any, info: Any, cv2_module=cv2, frame_len: int | None = None) -> np.ndarray:
-    """把常见 MVS 8-bit 像素格式转换为 OpenCV BGR（支持复用 ctypes 缓冲零拷贝读取）。"""
+def _resize_to_max_side(image: np.ndarray, max_side: int | None, cv2_module=cv2) -> np.ndarray:
+    if max_side is None or max_side <= 0:
+        return image
+    h, w = image.shape[:2]
+    longest = max(h, w)
+    if longest <= max_side:
+        return image
+    scale = float(max_side) / float(longest)
+    return cv2_module.resize(
+        image,
+        (max(1, round(w * scale)), max(1, round(h * scale))),
+        interpolation=cv2_module.INTER_AREA,
+    )
+
+
+def _pixel_to_bgr(
+    raw: Any,
+    info: Any,
+    cv2_module=cv2,
+    frame_len: int | None = None,
+    max_side: int | None = None,
+) -> np.ndarray:
+    """把常见 MVS 8-bit 像素格式转换为 OpenCV BGR（支持复用 ctypes 缓冲与预览前直接降采样）。
+
+    传入 ``max_side`` 时，单通道 Mono8 先降采样再转 3 通道 BGR，避免为实时预览分配几十 MB 的
+    全分辨率 BGR 原图。
+    """
     width, height = int(info.nWidth), int(info.nHeight)
     pixel_type = int(info.enPixelType)
     count = int(frame_len) if frame_len is not None else -1
     array = np.frombuffer(raw, dtype=np.uint8, count=count)
 
-    if pixel_type == 0x01080001:  # Mono8
-        return cv2_module.cvtColor(array[: width * height].reshape(height, width), cv2_module.COLOR_GRAY2BGR)
+    if pixel_type == 0x01080001:  # Mono8：先在单通道降采样，极大降低预览内存与 CPU 开销
+        mono = array[: width * height].reshape(height, width)
+        mono = _resize_to_max_side(mono, max_side, cv2_module=cv2_module)
+        return cv2_module.cvtColor(mono, cv2_module.COLOR_GRAY2BGR)
     if pixel_type == 0x01080008:  # BayerGR8
-        return cv2_module.cvtColor(array[: width * height].reshape(height, width), cv2_module.COLOR_BayerGR2BGR)
+        bgr = cv2_module.cvtColor(array[: width * height].reshape(height, width), cv2_module.COLOR_BayerGR2BGR)
+        return _resize_to_max_side(bgr, max_side, cv2_module=cv2_module)
     if pixel_type == 0x01080009:  # BayerRG8
-        return cv2_module.cvtColor(array[: width * height].reshape(height, width), cv2_module.COLOR_BayerRG2BGR)
+        bgr = cv2_module.cvtColor(array[: width * height].reshape(height, width), cv2_module.COLOR_BayerRG2BGR)
+        return _resize_to_max_side(bgr, max_side, cv2_module=cv2_module)
     if pixel_type == 0x0108000A:  # BayerGB8
-        return cv2_module.cvtColor(array[: width * height].reshape(height, width), cv2_module.COLOR_BayerGB2BGR)
+        bgr = cv2_module.cvtColor(array[: width * height].reshape(height, width), cv2_module.COLOR_BayerGB2BGR)
+        return _resize_to_max_side(bgr, max_side, cv2_module=cv2_module)
     if pixel_type == 0x0108000B:  # BayerBG8
-        return cv2_module.cvtColor(array[: width * height].reshape(height, width), cv2_module.COLOR_BayerBG2BGR)
+        bgr = cv2_module.cvtColor(array[: width * height].reshape(height, width), cv2_module.COLOR_BayerBG2BGR)
+        return _resize_to_max_side(bgr, max_side, cv2_module=cv2_module)
     if pixel_type == 0x02180014:  # RGB8 packed
-        return cv2_module.cvtColor(array[: width * height * 3].reshape(height, width, 3), cv2_module.COLOR_RGB2BGR)
+        rgb = array[: width * height * 3].reshape(height, width, 3)
+        rgb = _resize_to_max_side(rgb, max_side, cv2_module=cv2_module)
+        return cv2_module.cvtColor(rgb, cv2_module.COLOR_RGB2BGR)
     if pixel_type == 0x02180015:  # BGR8 packed
-        return array[: width * height * 3].reshape(height, width, 3).copy()
+        bgr = array[: width * height * 3].reshape(height, width, 3)
+        resized = _resize_to_max_side(bgr, max_side, cv2_module=cv2_module)
+        return resized if resized is not bgr else bgr.copy()
 
     raise RuntimeError(
         f"暂不支持的像素格式 0x{pixel_type:x}（{width}x{height}）。"
@@ -698,7 +733,7 @@ class HikRobotCamera:
         if ret != 0:
             raise RuntimeError(f"软件触发失败 {self.device_id}: 0x{int(ret):x}")
 
-    def read(self, timeout_ms: int = 1000) -> MVSFrame | None:
+    def read(self, timeout_ms: int = 1000, max_side: int | None = None) -> MVSFrame | None:
         if not self._grabbing:
             raise RuntimeError(f"相机尚未开始采集：{self.device_id}")
         api = self._api
@@ -710,7 +745,9 @@ class HikRobotCamera:
         )
         if ret != 0 or int(info.nFrameLen) <= 0:
             return None
-        image = _pixel_to_bgr(self._frame_buffer, info, frame_len=int(info.nFrameLen))
+        image = _pixel_to_bgr(
+            self._frame_buffer, info, frame_len=int(info.nFrameLen), max_side=max_side
+        )
         device_ts = (int(info.nDevTimeStampHigh) << 32) | int(info.nDevTimeStampLow)
         return MVSFrame(
             image_bgr=image,

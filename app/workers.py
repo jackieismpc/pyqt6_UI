@@ -16,6 +16,8 @@ import numpy as np
 from PyQt6.QtCore import QThread, pyqtSignal
 
 _MAX_PREVIEW_SIDE = 640
+_MAX_DUAL_PREVIEW_SIDE = 480
+_MAX_CAPTURE_SIDE = 2304
 _GC_EVERY_N_SHOTS = 20
 
 
@@ -154,12 +156,14 @@ class _OpenCVReader:
     def software_trigger(self) -> None:
         return
 
-    def read(self, _timeout_ms: int = 1000) -> MVSFrame | None:
+    def read(self, _timeout_ms: int = 1000, max_side: int | None = None) -> MVSFrame | None:
         if self._cap is None:
             return None
         ok, frame = self._cap.read()
         if not ok or frame is None:
             return None
+        if max_side is not None and max_side > 0:
+            frame = _downscale_for_preview(frame, max_side=max_side)
         self._frame_number += 1
         return MVSFrame(frame, frame_number=self._frame_number, host_timestamp=time.time_ns())
 
@@ -305,8 +309,8 @@ class RealtimeWorker(QThread):
             now,
         )
 
-    def _read_pair(self, timeout_ms: int) -> list[MVSFrame | None]:
-        return [reader.read(timeout_ms) for reader in self._readers]
+    def _read_pair(self, timeout_ms: int, max_side: int | None = None) -> list[MVSFrame | None]:
+        return [reader.read(timeout_ms, max_side=max_side) for reader in self._readers]
 
     def _reconnect_readers(self, max_attempts: int = 2) -> bool:
         """工业相机偶发断线时尝试有限次自动重连，避免直接退出实时模式。"""
@@ -399,10 +403,14 @@ class RealtimeWorker(QThread):
                     self.msleep(10)
                     continue
 
-                # 连续模式或硬件触发模式：持续取流。硬件触发时，SDK 只会在外部
-                # 脉冲到达后返回一帧；软件线程不会发送 TriggerSoftware。
+                # 连续模式或硬件触发模式：
+                # 1) 平时预览只读取压缩后的轻量图（单相机 <=640px，双相机 <=480px），绝不在内存中常驻原始大帧；
+                # 2) 仅当用户点击「拍摄」时抓取一帧算法处理尺寸（<=2304px）送入后端，处理完立即释放。
+                preview_limit = _MAX_DUAL_PREVIEW_SIDE if len(self._readers) >= 2 else _MAX_PREVIEW_SIDE
+                want_capture = self._pop_capture_request()
+                read_max_side = _MAX_CAPTURE_SIDE if want_capture else preview_limit
                 try:
-                    frames = self._read_pair(100)
+                    frames = self._read_pair(1000 if want_capture else 100, max_side=read_max_side)
                 except Exception as exc:  # noqa: BLE001
                     self.error.emit(f"相机取流异常，正在尝试自动重连：{exc}")
                     if not self._reconnect_readers():
@@ -413,11 +421,18 @@ class RealtimeWorker(QThread):
 
                 if all(frame is not None for frame in frames):
                     consecutive_read_failures = 0
-                    self._latest_frames = frames
                     now = time.monotonic()
-                    if now - last_preview >= preview_interval:
+                    if want_capture:
+                        self._emit_preview(frames)
+                        self._process_capture(frames)
+                        # 处理完立刻释放捕获帧引用，不在内存中滞留大数组
+                        frames = []
+                        self._latest_frames = [None] * len(self._camera_ids)
+                    elif now - last_preview >= preview_interval:
                         last_preview = now
                         self._emit_preview(frames)
+                elif want_capture:
+                    self.error.emit("尚未收到完整图像，请稍候再拍。")
                 elif self._trigger_mode == "continuous":
                     consecutive_read_failures += 1
                     if consecutive_read_failures >= max_continuous_failures:
@@ -425,12 +440,6 @@ class RealtimeWorker(QThread):
                         if not self._reconnect_readers():
                             self.error.emit("连续取流超时且重连失败，请检查相机连接后重试。")
                             break
-
-                if self._pop_capture_request():
-                    if all(frame is not None for frame in self._latest_frames):
-                        self._process_capture(self._latest_frames)
-                    else:
-                        self.error.emit("尚未收到完整图像，请稍候再拍。")
                 self.msleep(5)
         except Exception as exc:  # noqa: BLE001
             self.error.emit(f"实时相机任务异常：{exc}")

@@ -171,10 +171,20 @@ class StressAndMemoryTests(unittest.TestCase):
             session.close()
 
     def test_preview_downscale_caps_high_res_industrial_frame(self) -> None:
+        from types import SimpleNamespace
+        from app.hikrobot_camera import _pixel_to_bgr
+
         huge = np.zeros((3000, 4000, 3), dtype=np.uint8)
         small = _downscale_for_preview(huge, max_side=640)
         self.assertLessEqual(max(small.shape[:2]), 640)
         self.assertEqual(small.shape[2], 3)
+
+        # 验证 Mono8 大图在 _pixel_to_bgr 内部直接降采样，避免分配全尺寸 3 通道 BGR 原图
+        mono_raw = np.zeros(2400 * 3200, dtype=np.uint8)
+        info = SimpleNamespace(nWidth=3200, nHeight=2400, enPixelType=0x01080001)
+        preview_bgr = _pixel_to_bgr(mono_raw, info, frame_len=mono_raw.size, max_side=480)
+        self.assertLessEqual(max(preview_bgr.shape[:2]), 480)
+        self.assertEqual(preview_bgr.shape[2], 3)
 
     def test_hikrobot_apply_imaging_params_and_graceful_degradation(self) -> None:
         cam = HikRobotCamera("hikrobot:TEST001")
