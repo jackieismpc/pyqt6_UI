@@ -139,6 +139,33 @@ class StereoReconstructionTests(unittest.TestCase):
         rel_err = abs(pr.volume_m3 - true_vol) / true_vol
         self.assertLess(rel_err, 0.15)
 
+    def test_downward_30deg_pitched_stereo_recovers_pitch_and_true_height(self) -> None:
+        """左右放置且向下俯拍 30° 的双目相机：自动估计俯拍角并避免 cos(30°) 高度缩短误差。"""
+        stereo_params = _make_virtual_stereo(baseline_mm=160.0, angle_deg=10.0)
+        geom = build_stereo_geometry(stereo_params, (800, 600))
+
+        true_l, true_w, true_hb, true_hp = 0.11, 0.08, 0.14, 0.05
+        pitch_30 = math.radians(30.0)
+        verts = _crystal_vertices_camera_frame(
+            true_l, true_w, true_hb, true_hp, 0.0, 0.08, 0.78, yaw=0.0, pitch=pitch_30
+        )
+        mask_l, edge_l = _render_projected_mask(geom.P_left, verts, 800, 600)
+        mask_r, edge_r = _render_projected_mask(geom.P_right, verts, 800, 600)
+        wf_l = _wireframe_from_mask(mask_l, edge_l)
+        wf_r = _wireframe_from_mask(mask_r, edge_r)
+
+        pr = reconstruct_stereo_pair(wf_l, wf_r, geom, left_mask_full=mask_l, right_mask_full=mask_r)
+        self.assertTrue(pr.valid)
+        est_pitch_deg = math.degrees(pr.pitch_rad)
+        self.assertAlmostEqual(est_pitch_deg, 30.0, delta=6.0)
+        self.assertAlmostEqual(pr.dimensions_m["length"], true_l, delta=0.012)
+        self.assertAlmostEqual(pr.dimensions_m["total_height"], true_hb + true_hp, delta=0.025)
+        self.assertGreater(pr.reprojection_iou_left, 0.80)
+        self.assertGreater(pr.reprojection_iou_right, 0.80)
+
+        metric = consolidate_stereo_pairs([pr])
+        self.assertAlmostEqual(metric["stereo_metrics"]["estimated_pitch_deg"], 30.0, delta=6.0)
+
     def test_load_stereo_parameters_from_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "stereo_camera_parameters.json"

@@ -11,7 +11,7 @@
 - `crystalvol/silhouette.py`：边缘/分割掩膜转晶体剪影，抑制高光、黑条和台面倒影；
 - `crystalvol/wireframe.py`：倾角（Roll）主轴校正 + 分段线性宽度剖面拟合“长方体 + 四棱锥”；
 - `crystalvol/stage1.py`：单帧处理、跨帧旋转包络共识、可视化和 JSON 输出；
-- `crystalvol/stereo.py`：双目 3D 重建引擎（平行极线校正 / 大夹角投影自适应、三角化测距、双视角 3D 参数化模型联合优化与公制聚合）；
+- `crystalvol/stereo.py`：双目 3D 重建引擎（平行极线校正 / 大夹角投影自适应、极线互助重定位、俯拍倾角自动估计、三角化测距、轮廓距离变换 9 自由度联合优化与多组公制聚合）；
 - `crystalvol/stage2.py` / `metric.py`：尺度锚点和相机外参公制换算；
 - `crystalvol/camera_parameters.py`：统一单目与双目 JSON schema、加载优先级、外参选择和针孔换算；
 - `crystalvol/physical_constraints.py`：1–70 cm 长度及实时生长质量控制；

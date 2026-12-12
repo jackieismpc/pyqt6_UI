@@ -40,6 +40,7 @@ from .stereo import (
     StereoPairResult,
     build_stereo_geometry,
     consolidate_stereo_pairs,
+    epipolar_guided_relocalize,
     prepare_stereo_pair,
     reconstruct_stereo_pair,
     render_stereo_diagnostic,
@@ -206,20 +207,48 @@ class Stage1Session:
             if self._stereo_geometry is None or self._stereo_geometry.image_size != (w, h):
                 self._stereo_geometry = build_stereo_geometry(self.stereo_parameters, (w, h))
             l_prep, r_prep = prepare_stereo_pair(l_img, r_img, self._stereo_geometry)
-            out_l, mask_l = self._append_frame(
-                l_prep, f"{prefix}_left", camera_id=left_camera_id,
-                skip_undistort=True, return_full_mask=True,
+            f_l = InputFrame(f"{prefix}_left", l_prep, f"realtime://{prefix}_left", self._total_count, camera_id=left_camera_id)
+            f_r = InputFrame(f"{prefix}_right", r_prep, f"realtime://{prefix}_right", self._total_count + 1, camera_id=right_camera_id)
+            out_l = _process_frame(
+                f_l, self.cfg, self.segmenter,
+                previous_roi=self.previous_rois.get(left_camera_id), calibration=None,
             )
-            out_r, mask_r = self._append_frame(
-                r_prep, f"{prefix}_right", camera_id=right_camera_id,
-                skip_undistort=True, return_full_mask=True,
+            out_r = _process_frame(
+                f_r, self.cfg, self.segmenter,
+                previous_roi=self.previous_rois.get(right_camera_id), calibration=None,
             )
-            wf_l_full = _shift_wireframe(out_l.wireframe, out_l.roi.bbox[0], out_l.roi.bbox[1])
-            wf_r_full = _shift_wireframe(out_r.wireframe, out_r.roi.bbox[0], out_r.roi.bbox[1])
+            out_l, out_r, reloc_side = epipolar_guided_relocalize(
+                out_l, out_r, f_l, f_r, self._stereo_geometry, self.cfg, self.segmenter
+            )
+            mask_l = np.zeros((h, w), dtype=np.uint8)
+            lx1, ly1, lx2, ly2 = out_l.roi.bbox
+            if out_l.mask is not None:
+                mask_l[ly1:ly2, lx1:lx2] = out_l.mask
+            mask_r = np.zeros((h, w), dtype=np.uint8)
+            rx1, ry1, rx2, ry2 = out_r.roi.bbox
+            if out_r.mask is not None:
+                mask_r[ry1:ry2, rx1:rx2] = out_r.mask
+
+            write_frame_products(self.layout, out_l)
+            write_frame_products(self.layout, out_r)
+            _release_frame_buffers(out_l)
+            _release_frame_buffers(out_r)
+            self.frame_outputs.extend([out_l, out_r])
+            self.previous_rois[left_camera_id] = out_l.roi
+            self.previous_rois[right_camera_id] = out_r.roi
+            self.previous_roi = out_r.roi
+            self._total_count += 2
+            max_frames = max(int(self.cfg.max_session_frames), 1)
+            if len(self.frame_outputs) > max_frames:
+                del self.frame_outputs[:-max_frames]
+
+            wf_l_full = _shift_wireframe(out_l.wireframe, lx1, ly1)
+            wf_r_full = _shift_wireframe(out_r.wireframe, rx1, ry1)
             pr = reconstruct_stereo_pair(
                 wf_l_full, wf_r_full, self._stereo_geometry,
                 left_mask_full=mask_l, right_mask_full=mask_r,
                 pair_name=prefix,
+                relocalized_side=reloc_side,
             )
             self.stereo_pair_results.append(pr)
             max_pairs = max(int(self.cfg.max_session_frames) // 2, 1)

@@ -173,6 +173,8 @@ class ResultBar(QWidget):
 
         source_map = {
             "stereo_two_view_visual_hull": "双目 3D 联合",
+            "stereo_pitched_contour_fit": "双目俯拍轮廓",
+            "stereo_multipair_metric_envelope": "双目多视角公制",
             "stereo_triangulation_with_shape_prior": "双目三角化",
             "cross_frame_projection_envelope": "旋转包络",
             "cross_frame_projection_range": "多视角约束",
@@ -235,7 +237,11 @@ class ResultBar(QWidget):
                 epi = float(si.get("epipolar_error_px", 0.0))
                 iou = float(si.get("reprojection_iou", 0.0))
                 angle = float(si.get("convergence_angle_deg", 0.0))
-                metric_info += f"\n双目基线：{base_mm:.1f}mm · 夹角 {angle:.1f}° · 极线误差 {epi:.1f}px · 重投影 IoU {iou:.2f}"
+                pitch = float(si.get("estimated_pitch_deg", 0.0))
+                metric_info += (
+                    f"\n双目基线：{base_mm:.1f}mm · 夹角 {angle:.1f}° · 俯拍 {pitch:.1f}°"
+                    f" · 极线误差 {epi:.1f}px · 重投影 IoU {iou:.2f}"
+                )
             if si.get("corrected_by"):
                 metric_info += f"（已用尺度锚点校正 ×{si.get('correction_factor',1):.2f}）"
         if isinstance(res.metric, dict):

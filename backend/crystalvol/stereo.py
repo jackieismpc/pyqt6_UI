@@ -70,6 +70,7 @@ class StereoPairResult:
     dimensions_m: Dict[str, float]  # length, width, body_height, pyramid_height, total_height
     center_3d_m: Tuple[float, float, float]
     yaw_rad: float
+    pitch_rad: float
     volume_m3: float
     epipolar_error_px: float
     triangulated_distance_m: float
@@ -79,6 +80,7 @@ class StereoPairResult:
     convergence_angle_deg: float
     depth_source: str
     quality_weight: float
+    relocalized_side: Optional[str] = None
     left_wireframe_2d: Optional[np.ndarray] = None   # (9, 2) 3D 顶点重投影到左图
     right_wireframe_2d: Optional[np.ndarray] = None  # (9, 2) 3D 顶点重投影到右图
     warnings: List[str] = field(default_factory=list)
@@ -228,17 +230,91 @@ def _crystal_vertices_camera_frame(
     y_base: float,
     zc: float,
     yaw: float,
+    pitch: float = 0.0,
 ) -> np.ndarray:
-    """将 9 顶点标准晶体模型变换到左相机坐标系（X 右、Y 下、Z 前，米）。"""
+    """将 9 顶点标准晶体模型变换到左相机坐标系（X 右、Y 下、Z 前，米）。
+
+    支持相机向下俯拍角 ``pitch``（弧度，向下俯拍为正，如 30° ≈ 0.5236 rad）：
+    - 晶体竖直向上单位向量在相机坐标系下为 ``(0, -cos(pitch), -sin(pitch))``（顶点比底面更靠近相机）；
+    - 水平纵深（远离相机）单位向量为 ``(0, -sin(pitch), cos(pitch))``；
+    - 当 ``pitch = 0`` 时精确退化为水平平视模型。
+    """
     verts_obj = build_vertices(length, width, body_height, pyramid_height)  # (9, 3), z_obj 向上
-    c, s = float(np.cos(yaw)), float(np.sin(yaw))
+    cy, sy = float(np.cos(yaw)), float(np.sin(yaw))
+    cp, sp = float(np.cos(pitch)), float(np.sin(pitch))
     xo = verts_obj[:, 0]
     yo = verts_obj[:, 1]
     zo = verts_obj[:, 2]
-    xc_pts = xc + xo * c - yo * s
-    yc_pts = y_base - zo
-    zc_pts = zc + xo * s + yo * c
+    # 先在水平底面内绕晶体竖轴旋转方位角 yaw
+    xr = xo * cy - yo * sy
+    yr = xo * sy + yo * cy
+    # 再应用相机向下俯拍角 pitch
+    xc_pts = xc + xr
+    yc_pts = y_base - yr * sp - zo * cp
+    zc_pts = zc + yr * cp - zo * sp
     return np.stack([xc_pts, yc_pts, zc_pts], axis=1)
+
+
+def _estimate_pitch_from_spine(apex_3d: np.ndarray, base_3d: np.ndarray) -> float:
+    """由三角化得到的 3D 晶体竖轴向量 (apex - base) 估计相机向下俯拍角（弧度）。"""
+    spine = np.asarray(apex_3d, dtype=np.float64) - np.asarray(base_3d, dtype=np.float64)
+    # 相机坐标系下竖直向上为 (0, -cos(pitch), -sin(pitch))
+    up_y = -float(spine[1])
+    up_z = -float(spine[2])
+    if up_y <= 1e-4:
+        return 0.0
+    pitch = float(np.arctan2(up_z, up_y))
+    return float(np.clip(pitch, np.radians(-10.0), np.radians(60.0)))
+
+
+def _boundary_distance_transform(mask: Optional[np.ndarray]) -> Optional[np.ndarray]:
+    """计算观测剪影外边界的 2D 欧氏距离变换图，用于轮廓 Chamfer 精配准。"""
+    if mask is None or mask.size == 0 or np.count_nonzero(mask) < 20:
+        return None
+    boundary = cv2.morphologyEx(
+        (mask > 0).astype(np.uint8) * 255,
+        cv2.MORPH_GRADIENT,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+    )
+    if np.count_nonzero(boundary) == 0:
+        return None
+    inv = np.where(boundary > 0, 0, 255).astype(np.uint8)
+    return cv2.distanceTransform(inv, cv2.DIST_L2, 3).astype(np.float32)
+
+
+def _sample_projected_hull_distances(
+    pts_2d: np.ndarray,
+    dt: Optional[np.ndarray],
+    n_samples: int = 16,
+) -> np.ndarray:
+    """沿投影 2D 凸包周长均匀采样，查询到观测剪影边界的距离（像素）。"""
+    if dt is None or len(pts_2d) < 3:
+        return np.zeros(n_samples, dtype=np.float64)
+    h, w = dt.shape[:2]
+    hull = cv2.convexHull(pts_2d.astype(np.float32)).reshape(-1, 2)
+    if len(hull) < 3:
+        return np.zeros(n_samples, dtype=np.float64)
+    # 沿闭合多边形边按弧长均匀采样
+    closed = np.vstack([hull, hull[0:1]])
+    seg_vecs = np.diff(closed, axis=0)
+    seg_lens = np.hypot(seg_vecs[:, 0], seg_vecs[:, 1])
+    total_len = float(np.sum(seg_lens))
+    if total_len < 1e-3:
+        return np.zeros(n_samples, dtype=np.float64)
+    cum = np.concatenate([[0.0], np.cumsum(seg_lens)])
+    targets = np.linspace(0.0, total_len, n_samples, endpoint=False)
+    dists = np.empty(n_samples, dtype=np.float64)
+    for i, s in enumerate(targets):
+        idx = int(np.searchsorted(cum, s, side="right")) - 1
+        idx = max(0, min(idx, len(seg_lens) - 1))
+        frac = (s - cum[idx]) / max(float(seg_lens[idx]), 1e-6)
+        px = float(closed[idx, 0] + frac * seg_vecs[idx, 0])
+        py = float(closed[idx, 1] + frac * seg_vecs[idx, 1])
+        ix = int(np.clip(round(px), 0, w - 1))
+        iy = int(np.clip(round(py), 0, h - 1))
+        out_pen = max(0.0, -px, px - (w - 1), -py, py - (h - 1))
+        dists[i] = float(dt[iy, ix]) + out_pen
+    return dists
 
 
 def _project_points(P: np.ndarray, pts_3d: np.ndarray) -> np.ndarray:
@@ -316,9 +392,13 @@ def reconstruct_stereo_pair(
     right_mask_full: Optional[np.ndarray] = None,
     pair_name: str = "pair_0001",
     max_epipolar_error_ratio: float = 0.04,
+    pitch_hint_deg: Optional[float] = None,
+    relocalized_side: Optional[str] = None,
 ) -> StereoPairResult:
-    """对单组同步左右线框/剪影执行双目 3D 重建（三角化 + 双视角参数化优化）。"""
+    """对单组同步左右线框/剪影执行双目 3D 重建（三角化 + 俯拍倾角 + 轮廓距离变换联合优化）。"""
     warnings: List[str] = []
+    if relocalized_side:
+        warnings.append(f"已触发极线互助重定位（修正 {relocalized_side} 侧视图）。")
     w_img, h_img = geom.image_size
     lm_l = _canonical_landmarks(left_wf_full)
     lm_r = _canonical_landmarks(right_wf_full)
@@ -363,19 +443,28 @@ def reconstruct_stereo_pair(
     xc_init = float(np.median(valid_pts[:, 0]))
     y_base_init = float(key_3d[2, 1]) if valid_z[2] else float(np.max(valid_pts[:, 1]))
 
-    # 由 3D 三角化直接获取初始公制高度；若个别关键点深度异常则回退针孔换算
+    # 俯拍倾角初值：优先由三角化的 3D 晶体竖轴向量 (apex - base) 自动反推
+    if pitch_hint_deg is not None:
+        pitch_init = float(np.radians(np.clip(float(pitch_hint_deg), -10.0, 60.0)))
+    elif valid_z[0] and valid_z[2]:
+        pitch_init = _estimate_pitch_from_spine(key_3d[0], key_3d[2])
+    else:
+        pitch_init = 0.0
+
+    # 由 3D 三角化直接获取初始公制高度（对俯拍角天然不变）；若个别关键点异常则按 cos(pitch) 补偿针孔换算
     f_px = max(geom.focal_length_px, 1.0)
     obs_l_len_px = float(left_wf_full.geometry_px.get("length_px", 0.0))
     obs_r_len_px = float(right_wf_full.geometry_px.get("length_px", 0.0))
     obs_l_hb_px = float(left_wf_full.geometry_px.get("body_height_px", 0.0))
     obs_l_hp_px = float(left_wf_full.geometry_px.get("pyramid_height_px", 0.0))
+    cos_p = max(float(np.cos(pitch_init)), 0.35)
 
     if valid_z[0] and valid_z[1] and valid_z[2]:
         hb_init = float(np.linalg.norm(key_3d[2] - key_3d[1]))
         hp_init = float(np.linalg.norm(key_3d[1] - key_3d[0]))
     else:
-        hb_init = obs_l_hb_px * zc_init / f_px
-        hp_init = obs_l_hp_px * zc_init / f_px
+        hb_init = (obs_l_hb_px * zc_init / f_px) / cos_p
+        hp_init = (obs_l_hp_px * zc_init / f_px) / cos_p
 
     l_init_left = obs_l_len_px * zc_init / f_px
     l_init_right = obs_r_len_px * zc_init / f_px
@@ -391,7 +480,7 @@ def reconstruct_stereo_pair(
     hb_init = float(np.clip(hb_init, 0.005, 1.5))
     hp_init = float(np.clip(hp_init, 0.002, 1.0))
 
-    # 3) Level 2: 双视角 3D 参数化模型联合优化 (L, W, Hb, Hp, Xc, Y_base, Zc, yaw)
+    # 3) Level 2: 双视角 9 自由度 3D 参数化模型联合优化 (L, W, Hb, Hp, Xc, Y_base, Zc, yaw, pitch)
     obs_l_apex = np.asarray(lm_l["apex"], dtype=np.float64)
     obs_l_sh = np.asarray(lm_l["shoulder_center"], dtype=np.float64)
     obs_l_base = np.asarray(lm_l["base_center"], dtype=np.float64)
@@ -399,35 +488,42 @@ def reconstruct_stereo_pair(
     obs_r_sh = np.asarray(lm_r["shoulder_center"], dtype=np.float64)
     obs_r_base = np.asarray(lm_r["base_center"], dtype=np.float64)
 
-    # 夹角自适应深度先验正则：夹角越大（如正交双视图），W 越直接可观测，正则权重越小
+    # 预计算左右观测剪影边界的 2D 距离变换（用于俯拍与斜角姿态下的轮廓 Chamfer 精配准）
+    dt_left = _boundary_distance_transform(left_mask_full)
+    dt_right = _boundary_distance_transform(right_mask_full)
+    use_dt = dt_left is not None and dt_right is not None
+
+    # 夹角 + 俯拍角自适应深度先验正则：
+    # 大汇聚角（>=35°）或大俯拍角（>=20° 且有轮廓 DT）时 W 的可观测性显著增强，减小先验权重。
     alpha = geom.convergence_angle_deg
+    pitch_deg_init = float(np.degrees(pitch_init))
     if alpha >= 35.0:
         reg_weight = 1.5
-    elif alpha >= 20.0:
-        reg_weight = 6.0
+    elif alpha >= 20.0 or (pitch_deg_init >= 20.0 and use_dt):
+        reg_weight = 5.0
     else:
-        reg_weight = 18.0
+        reg_weight = 16.0
 
     def _residuals(params: np.ndarray) -> np.ndarray:
-        L, W, Hb, Hp, xc, yb, zc, yaw = params
-        verts_3d = _crystal_vertices_camera_frame(L, W, Hb, Hp, xc, yb, zc, yaw)
+        L, W, Hb, Hp, xc, yb, zc, yaw, pitch = params
+        verts_3d = _crystal_vertices_camera_frame(L, W, Hb, Hp, xc, yb, zc, yaw, pitch)
         proj_l = _project_points(geom.P_left, verts_3d)
         proj_r = _project_points(geom.P_right, verts_3d)
 
-        # 左/右图预测关键点（apex=8, shoulder=4..7, base=0..3）
+        # 左/右图预测关键点（俯拍时可见底边为前景最低点 max(y)，平视时 max == mean）
         pred_l_apex = proj_l[8]
         pred_l_sh_y = float(np.mean(proj_l[4:8, 1]))
-        pred_l_base_y = float(np.mean(proj_l[0:4, 1]))
+        pred_l_base_y = float(proj_l[0:4, 1].max())
         pred_l_cx = float(0.5 * (proj_l[0:8, 0].min() + proj_l[0:8, 0].max()))
         pred_l_w = float(proj_l[0:8, 0].max() - proj_l[0:8, 0].min())
 
         pred_r_apex = proj_r[8]
         pred_r_sh_y = float(np.mean(proj_r[4:8, 1]))
-        pred_r_base_y = float(np.mean(proj_r[0:4, 1]))
+        pred_r_base_y = float(proj_r[0:4, 1].max())
         pred_r_cx = float(0.5 * (proj_r[0:8, 0].min() + proj_r[0:8, 0].max()))
         pred_r_w = float(proj_r[0:8, 0].max() - proj_r[0:8, 0].min())
 
-        return np.array([
+        core = np.array([
             pred_l_apex[0] - obs_l_apex[0],
             pred_l_apex[1] - obs_l_apex[1],
             pred_l_cx - obs_l_base[0],
@@ -441,36 +537,54 @@ def reconstruct_stereo_pair(
             pred_r_base_y - obs_r_base[1],
             pred_r_w - obs_r_len_px,
             reg_weight * (W / max(L, 1e-4) - prior_ratio),
+            # 轻度约束俯拍角不要偏离三角化初值过远
+            6.0 * (pitch - pitch_init),
         ], dtype=np.float64)
 
-    x0 = np.array([l_init, w_init, hb_init, hp_init, xc_init, y_base_init, zc_init, 0.0], dtype=np.float64)
-    lower = np.array([0.005, 0.005, 0.005, 0.001, xc_init - 0.5, y_base_init - 0.5, max(0.05, zc_init * 0.4), -np.pi * 0.5])
-    upper = np.array([0.80, 0.80, 1.50, 1.00, xc_init + 0.5, y_base_init + 0.5, zc_init * 2.5, np.pi * 0.5])
+        if use_dt:
+            d_l = _sample_projected_hull_distances(proj_l, dt_left, n_samples=16) * 0.45
+            d_r = _sample_projected_hull_distances(proj_r, dt_right, n_samples=16) * 0.45
+            return np.concatenate([core, d_l, d_r])
+        return core
+
+    x0 = np.array([l_init, w_init, hb_init, hp_init, xc_init, y_base_init, zc_init, 0.0, pitch_init], dtype=np.float64)
+    lower = np.array([
+        0.005, 0.005, 0.005, 0.001,
+        xc_init - 0.5, y_base_init - 0.5, max(0.05, zc_init * 0.4),
+        -np.pi * 0.5, np.radians(-15.0),
+    ])
+    upper = np.array([
+        0.80, 0.80, 1.50, 1.00,
+        xc_init + 0.5, y_base_init + 0.5, zc_init * 2.5,
+        np.pi * 0.5, np.radians(60.0),
+    ])
     x0 = np.clip(x0, lower + 1e-5, upper - 1e-5)
 
     try:
-        opt = least_squares(_residuals, x0, bounds=(lower, upper), loss="soft_l1", max_nfev=120)
-        L_opt, W_opt, Hb_opt, Hp_opt, xc_opt, yb_opt, zc_opt, yaw_opt = [float(v) for v in opt.x]
+        opt = least_squares(_residuals, x0, bounds=(lower, upper), loss="soft_l1", max_nfev=140)
+        L_opt, W_opt, Hb_opt, Hp_opt, xc_opt, yb_opt, zc_opt, yaw_opt, pitch_opt = [float(v) for v in opt.x]
     except Exception as exc:  # noqa: BLE001
         warnings.append(f"双视角联合优化回退三角化初值：{exc}")
-        L_opt, W_opt, Hb_opt, Hp_opt, xc_opt, yb_opt, zc_opt, yaw_opt = [float(v) for v in x0]
+        L_opt, W_opt, Hb_opt, Hp_opt, xc_opt, yb_opt, zc_opt, yaw_opt, pitch_opt = [float(v) for v in x0]
 
     # 保证 L >= W（长边为 length，侧向深度为 width）
     if W_opt > L_opt:
         L_opt, W_opt = W_opt, L_opt
         yaw_opt = float(yaw_opt + np.pi * 0.5)
 
-    verts_final = _crystal_vertices_camera_frame(L_opt, W_opt, Hb_opt, Hp_opt, xc_opt, yb_opt, zc_opt, yaw_opt)
+    verts_final = _crystal_vertices_camera_frame(L_opt, W_opt, Hb_opt, Hp_opt, xc_opt, yb_opt, zc_opt, yaw_opt, pitch_opt)
     proj_l_final = _project_points(geom.P_left, verts_final)
     proj_r_final = _project_points(geom.P_right, verts_final)
     iou_l = _hull_iou(proj_l_final, left_mask_full)
     iou_r = _hull_iou(proj_r_final, right_mask_full)
 
-    depth_source = (
-        "stereo_two_view_visual_hull"
-        if geom.convergence_angle_deg >= 25.0
-        else "stereo_triangulation_with_shape_prior"
-    )
+    if geom.convergence_angle_deg >= 25.0:
+        depth_source = "stereo_two_view_visual_hull"
+    elif float(np.degrees(pitch_opt)) >= 15.0 and use_dt:
+        depth_source = "stereo_pitched_contour_fit"
+    else:
+        depth_source = "stereo_triangulation_with_shape_prior"
+
     vol_m3 = compute_volume(L_opt, W_opt, Hb_opt, Hp_opt)
     epi_factor = float(np.clip(1.0 - epipolar_error_px / max(max_epi_px * 2.0, 1.0), 0.1, 1.0))
     vis_factor = 0.5 * (float(left_wf_full.visible_ratio) + float(right_wf_full.visible_ratio))
@@ -488,8 +602,9 @@ def reconstruct_stereo_pair(
             "pyramid_height": Hp_opt,
             "total_height": Hb_opt + Hp_opt,
         },
-        center_3d_m=(xc_opt, yb_opt - 0.5 * (Hb_opt + Hp_opt), zc_opt),
+        center_3d_m=(xc_opt, yb_opt - 0.5 * (Hb_opt + Hp_opt) * float(np.cos(pitch_opt)), zc_opt),
         yaw_rad=yaw_opt,
+        pitch_rad=pitch_opt,
         volume_m3=vol_m3,
         epipolar_error_px=epipolar_error_px,
         triangulated_distance_m=zc_opt,
@@ -499,6 +614,7 @@ def reconstruct_stereo_pair(
         convergence_angle_deg=geom.convergence_angle_deg,
         depth_source=depth_source,
         quality_weight=quality_weight,
+        relocalized_side=relocalized_side,
         left_wireframe_2d=proj_l_final,
         right_wireframe_2d=proj_r_final,
         warnings=warnings,
@@ -518,6 +634,7 @@ def _invalid_pair_result(
         dimensions_m={"length": 0.0, "width": 0.0, "body_height": 0.0, "pyramid_height": 0.0, "total_height": 0.0},
         center_3d_m=(0.0, 0.0, 0.0),
         yaw_rad=0.0,
+        pitch_rad=0.0,
         volume_m3=0.0,
         epipolar_error_px=epipolar_error_px,
         triangulated_distance_m=0.0,
@@ -529,6 +646,146 @@ def _invalid_pair_result(
         quality_weight=0.0,
         warnings=warnings,
     )
+
+
+def _epipolar_band_box_norm(
+    strong_bbox: Tuple[int, int, int, int],
+    geom: StereoGeometry,
+    *,
+    strong_is_left: bool,
+    min_depth_m: float = 0.15,
+    max_depth_m: float = 3.5,
+) -> Tuple[float, float, float, float]:
+    """将高质量一侧的晶体框沿极线约束映射到另一侧的归一化搜索窗 (x1, y1, x2, y2)。"""
+    w_img, h_img = geom.image_size
+    x1, y1, x2, y2 = strong_bbox
+    bh = max(y2 - y1, 10)
+    bw = max(x2 - x1, 10)
+
+    if geom.mode == "rectified_parallel":
+        # 平行极线校正：y 范围一致，x 按合法工作深度范围的视差区间平移
+        d_min = geom.focal_length_px * geom.baseline_m / max(max_depth_m, 0.1)
+        d_max = geom.focal_length_px * geom.baseline_m / max(min_depth_m, 0.05)
+        if strong_is_left:
+            tx1 = max(0.0, x1 - d_max)
+            tx2 = min(float(w_img), x2 - d_min + bw * 0.25)
+        else:
+            tx1 = max(0.0, x1 + d_min - bw * 0.25)
+            tx2 = min(float(w_img), x2 + d_max)
+        ty1 = max(0.0, y1 - bh * 0.18)
+        ty2 = min(float(h_img), y2 + bh * 0.18)
+    else:
+        # 通用大夹角模式：把强侧四角点映射为弱侧极线，取在图像范围内的 y 包络
+        F_use = geom.F if strong_is_left else geom.F.T
+        ys_hit: list[float] = []
+        for cx, cy in ((x1, y1), (x2, y1), (x1, y2), (x2, y2)):
+            line = F_use @ np.array([float(cx), float(cy), 1.0], dtype=np.float64)
+            a, b, c = float(line[0]), float(line[1]), float(line[2])
+            if abs(b) > 1e-6:
+                for x_test in (0.0, float(w_img) * 0.5, float(w_img)):
+                    y_test = -(a * x_test + c) / b
+                    if -h_img * 0.2 <= y_test <= h_img * 1.2:
+                        ys_hit.append(y_test)
+        if ys_hit:
+            ty1 = max(0.0, min(ys_hit) - bh * 0.15)
+            ty2 = min(float(h_img), max(ys_hit) + bh * 0.15)
+        else:
+            ty1 = max(0.0, y1 - bh * 0.25)
+            ty2 = min(float(h_img), y2 + bh * 0.25)
+        tx1, tx2 = 0.0, float(w_img)
+
+    if tx2 - tx1 < w_img * 0.08:
+        tx1, tx2 = 0.0, float(w_img)
+    if ty2 - ty1 < h_img * 0.08:
+        ty1 = max(0.0, y1 - bh * 0.25)
+        ty2 = min(float(h_img), y2 + bh * 0.25)
+    return (
+        float(np.clip(tx1 / w_img, 0.0, 0.98)),
+        float(np.clip(ty1 / h_img, 0.0, 0.98)),
+        float(np.clip(tx2 / w_img, 0.02, 1.0)),
+        float(np.clip(ty2 / h_img, 0.02, 1.0)),
+    )
+
+
+def epipolar_guided_relocalize(
+    out_l: Any,
+    out_r: Any,
+    frame_l: InputFrame,
+    frame_r: InputFrame,
+    geom: StereoGeometry,
+    cfg: Stage1Config,
+    segmenter: Any,
+    *,
+    max_epipolar_error_ratio: float = 0.04,
+) -> Tuple[Any, Any, Optional[str]]:
+    """当双目极线误差过大或单侧拟合失败时，用强侧极线带引导弱侧重定位。
+
+    返回 ``(final_out_l, final_out_r, relocalized_side)``。
+    """
+    from dataclasses import replace as _replace
+    from .stage1 import _process_frame, _shift_wireframe
+
+    wf_l = _shift_wireframe(out_l.wireframe, out_l.roi.bbox[0], out_l.roi.bbox[1])
+    wf_r = _shift_wireframe(out_r.wireframe, out_r.roi.bbox[0], out_r.roi.bbox[1])
+    lm_l = _canonical_landmarks(wf_l)
+    lm_r = _canonical_landmarks(wf_r)
+    h_img = geom.image_size[1]
+    max_epi_px = max(20.0, float(h_img) * float(max_epipolar_error_ratio))
+
+    def _pair_epi_err(l_map: dict, r_map: dict) -> float:
+        if not l_map or not r_map:
+            return float("inf")
+        if geom.mode == "rectified_parallel":
+            return float(np.mean([abs(l_map[k][1] - r_map[k][1]) for k in ("apex", "shoulder_center", "base_center")]))
+        return float(np.mean([
+            _sampson_epipolar_error_px(geom.F, np.asarray(l_map[k]), np.asarray(r_map[k]))
+            for k in ("apex", "shoulder_center", "base_center")
+        ]))
+
+    old_err = _pair_epi_err(lm_l, lm_r)
+    needs_retry = (
+        old_err > max_epi_px
+        or (out_l.wireframe.fit_ready != out_r.wireframe.fit_ready)
+    )
+    if not needs_retry:
+        return out_l, out_r, None
+
+    score_l = (1.0 if out_l.wireframe.fit_ready else 0.0) + float(out_l.selection_confidence)
+    score_r = (1.0 if out_r.wireframe.fit_ready else 0.0) + float(out_r.selection_confidence)
+    strong_is_left = score_l >= score_r
+    strong_out = out_l if strong_is_left else out_r
+    weak_frame = frame_r if strong_is_left else frame_l
+    if weak_frame.image_bgr is None:
+        return out_l, out_r, None
+
+    comp = strong_out.roi.component_bbox
+    strong_box = comp if (comp[2] > comp[0] and comp[3] > comp[1]) else strong_out.roi.bbox
+    band_norm = _epipolar_band_box_norm(strong_box, geom, strong_is_left=strong_is_left)
+    retry_cfg = _replace(
+        cfg,
+        localize=_replace(
+            cfg.localize,
+            preselection_enabled=True,
+            preselection_roi=band_norm,
+            preselection_search_margin=0.25,
+        ),
+    )
+    try:
+        retried = _process_frame(weak_frame, retry_cfg, segmenter, calibration=None)
+    except Exception:  # noqa: BLE001
+        return out_l, out_r, None
+
+    retried_wf = _shift_wireframe(retried.wireframe, retried.roi.bbox[0], retried.roi.bbox[1])
+    retried_lm = _canonical_landmarks(retried_wf)
+    new_err = _pair_epi_err(lm_l, retried_lm) if strong_is_left else _pair_epi_err(retried_lm, lm_r)
+
+    if new_err < old_err * 0.85 or (not (out_r if strong_is_left else out_l).wireframe.fit_ready and retried.wireframe.fit_ready):
+        side = "right" if strong_is_left else "left"
+        log(f"[{weak_frame.name}] 极线互助重定位生效（{side}）：极线误差 {old_err:.1f}px -> {new_err:.1f}px")
+        if strong_is_left:
+            return out_l, retried, side
+        return retried, out_r, side
+    return out_l, out_r, None
 
 
 def _mad_weighted_mean(values: np.ndarray, weights: np.ndarray) -> float:
@@ -552,12 +809,30 @@ def consolidate_stereo_pairs(
         return {}
 
     weights = np.array([max(p.quality_weight, 1e-3) for p in valid_pairs], dtype=np.float64)
-    length_m = _mad_weighted_mean(np.array([p.dimensions_m["length"] for p in valid_pairs]), weights)
-    width_m = _mad_weighted_mean(np.array([p.dimensions_m["width"] for p in valid_pairs]), weights)
+    length_arr = np.array([p.dimensions_m["length"] for p in valid_pairs], dtype=np.float64)
+    width_arr = np.array([p.dimensions_m["width"] for p in valid_pairs], dtype=np.float64)
+    length_m = _mad_weighted_mean(length_arr, weights)
+    width_m = _mad_weighted_mean(width_arr, weights)
     body_m = _mad_weighted_mean(np.array([p.dimensions_m["body_height"] for p in valid_pairs]), weights)
     pyr_m = _mad_weighted_mean(np.array([p.dimensions_m["pyramid_height"] for p in valid_pairs]), weights)
     total_m = body_m + pyr_m
     dist_m = _mad_weighted_mean(np.array([p.triangulated_distance_m for p in valid_pairs]), weights)
+    pitch_deg = float(np.degrees(_mad_weighted_mean(np.array([p.pitch_rad for p in valid_pairs]), weights)))
+
+    # 多组双目对覆盖不同旋转角度时，在公制域利用旋转包络进一步收紧 (L, W)
+    depth_source = valid_pairs[-1].depth_source
+    if len(valid_pairs) >= 4:
+        med_l = float(np.median(length_arr))
+        spread = (float(length_arr.max()) - float(length_arr.min())) / max(med_l, 1e-6)
+        if spread >= 0.15:
+            p_min = float(length_arr.min())
+            p_max = float(length_arr.max())
+            if p_max > p_min * 1.05:
+                l_env = float(np.sqrt(max(p_max * p_max - p_min * p_min, p_min * p_min)))
+                w_env = float(np.clip(min(p_min, l_env), 0.25 * l_env, l_env))
+                length_m = 0.5 * length_m + 0.5 * l_env
+                width_m = 0.5 * width_m + 0.5 * w_env
+                depth_source = "stereo_multipair_metric_envelope"
 
     length_cm = length_m * 100.0
     width_cm = width_m * 100.0
@@ -571,11 +846,12 @@ def consolidate_stereo_pairs(
     mean_iou = float(np.mean([0.5 * (p.reprojection_iou_left + p.reprojection_iou_right) for p in valid_pairs]))
     angle_deg = float(valid_pairs[-1].convergence_angle_deg)
     baseline_m = float(valid_pairs[-1].baseline_m)
-    depth_source = valid_pairs[-1].depth_source
 
-    # 透明的相对误差估计：大夹角双视图或更多双目对具有更低的深度不确定性
-    if angle_deg >= 25.0:
+    # 透明的相对误差估计：大夹角、俯拍轮廓配准或多组旋转双目具有更低的深度不确定性
+    if angle_deg >= 25.0 or depth_source == "stereo_multipair_metric_envelope":
         uncertainty_pct = round(max(4.0, 10.0 - min(len(valid_pairs), 5) * 0.8 + mean_epi * 0.15), 1)
+    elif depth_source == "stereo_pitched_contour_fit":
+        uncertainty_pct = round(max(6.0, 13.0 - min(len(valid_pairs), 5) * 0.9 + mean_epi * 0.18), 1)
     else:
         uncertainty_pct = round(max(8.0, 18.0 - min(len(valid_pairs), 5) * 1.0 + mean_epi * 0.2), 1)
 
@@ -596,6 +872,7 @@ def consolidate_stereo_pairs(
             "distance_m": dist_m,
             "baseline_m": baseline_m,
             "convergence_angle_deg": angle_deg,
+            "estimated_pitch_deg": round(pitch_deg, 1),
             "valid_pair_count": len(valid_pairs),
             "total_pair_count": len(pair_results),
             "epipolar_error_px": mean_epi,
@@ -606,6 +883,7 @@ def consolidate_stereo_pairs(
         "stereo_metrics": {
             "baseline_m": baseline_m,
             "convergence_angle_deg": angle_deg,
+            "estimated_pitch_deg": round(pitch_deg, 1),
             "triangulated_distance_m": dist_m,
             "epipolar_error_px": mean_epi,
             "reprojection_iou_left": float(np.mean([p.reprojection_iou_left for p in valid_pairs])),
@@ -724,6 +1002,9 @@ def run_stereo_batch(
 
                 out_l = _process_frame(f_l, cfg, segmenter, calibration=None)
                 out_r = _process_frame(f_r, cfg, segmenter, calibration=None)
+                out_l, out_r, reloc_side = epipolar_guided_relocalize(
+                    out_l, out_r, f_l, f_r, geom_cache, cfg, segmenter
+                )
 
                 mask_l_full = np.zeros((h, w), dtype=np.uint8)
                 lx1, ly1, lx2, ly2 = out_l.roi.bbox
@@ -740,6 +1021,7 @@ def run_stereo_batch(
                     wf_l_full, wf_r_full, geom_cache,
                     left_mask_full=mask_l_full, right_mask_full=mask_r_full,
                     pair_name=pair_name,
+                    relocalized_side=reloc_side,
                 )
                 pair_results.append(pr)
 
@@ -798,6 +1080,7 @@ __all__ = [
     "StereoPairResult",
     "build_stereo_geometry",
     "consolidate_stereo_pairs",
+    "epipolar_guided_relocalize",
     "prepare_stereo_pair",
     "reconstruct_stereo_pair",
     "render_stereo_diagnostic",
