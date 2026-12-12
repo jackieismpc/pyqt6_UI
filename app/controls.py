@@ -164,15 +164,6 @@ class ControlBar(QWidget):
         self.cam_b_combo.setMinimumWidth(180)
         self.cam_b_combo.setToolTip("双相机模式选择右/辅相机；选择不启用则为单相机")
 
-        self.trigger_label = QLabel("触发")
-        self.trigger_label.setObjectName("panelSecondary")
-        self.trigger_combo = QComboBox()
-        self.trigger_combo.setMinimumWidth(112)
-        self.trigger_combo.addItem("连续预览", "continuous")
-        self.trigger_combo.addItem("软件触发", "software")
-        self.trigger_combo.addItem("硬件触发", "hardware")
-        self.trigger_combo.currentIndexChanged.connect(self._on_trigger_mode_changed)
-
         self.shots_label = QLabel("目标张数")
         self.shots_label.setObjectName("panelSecondary")
         self.shots_spin = QSpinBox()
@@ -187,7 +178,7 @@ class ControlBar(QWidget):
         self.shot_counter.setObjectName("panelSecondary")
         self.btn_stop_realtime = QPushButton("结束实时")
         for w in (self.cam_label, self.cam_combo, self.cam_b_label, self.cam_b_combo,
-                  self.trigger_label, self.trigger_combo, self.shots_label, self.shots_spin,
+                  self.shots_label, self.shots_spin,
                   self.btn_capture, self.btn_camera_params, self.shot_counter, self.btn_stop_realtime):
             layout.addWidget(w)
 
@@ -228,11 +219,6 @@ class ControlBar(QWidget):
     def _on_run_clicked(self):
         self.runRequested.emit(self.current_input_type())
 
-    def _on_trigger_mode_changed(self, _index: int):
-        self.btn_capture.setText(
-            "同步触发" if self.current_trigger_mode() == "software" else "拍摄"
-        )
-
     def _on_preselection_toggled(self, checked: bool):
         if checked:
             self.preselectionRequested.emit()
@@ -267,8 +253,8 @@ class ControlBar(QWidget):
         return self.save_check.isChecked()
 
     def current_trigger_mode(self) -> str:
-        """返回 continuous、software 或 hardware。"""
-        return str(self.trigger_combo.currentData() or "continuous")
+        """实时桌面界面统一由 SDK 连续取流预览并按「拍摄」同步采集。"""
+        return "continuous"
 
     # ---- 状态设置 ----
     def _populate_cameras(self, cameras: list[CameraDevice] | None):
@@ -294,8 +280,10 @@ class ControlBar(QWidget):
         return self.cam_combo.currentData() or "0"
 
     def current_camera_ids(self) -> list[str]:
-        """返回实时采集使用的 1 或 2 个设备 ID。"""
+        """返回实时采集使用的 1 或 2 个设备 ID（单目模式只取相机 A）。"""
         first = self.current_camera_id()
+        if self._camera_mode != "stereo":
+            return [first]
         second = self.cam_b_combo.currentData() or ""
         return [first, second] if second and second != first else [first]
 
@@ -345,9 +333,12 @@ class ControlBar(QWidget):
             self.btn_cancel.setVisible(False)
         else:
             self._sync_frame_visibility()
-        # 实时控件
-        for w in (self.cam_label, self.cam_combo, self.cam_b_label, self.cam_b_combo,
-                  self.trigger_label, self.trigger_combo, self.shots_label, self.shots_spin,
+        # 实时控件（单目模式不显示相机 B；不暴露硬件/软件触发下拉框）
+        show_cam_b = active and (self._camera_mode == "stereo")
+        self.cam_b_label.setVisible(show_cam_b)
+        self.cam_b_combo.setVisible(show_cam_b)
+        for w in (self.cam_label, self.cam_combo,
+                  self.shots_label, self.shots_spin,
                   self.btn_capture, self.btn_camera_params, self.shot_counter, self.btn_stop_realtime):
             w.setVisible(active)
 

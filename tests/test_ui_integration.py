@@ -53,6 +53,11 @@ class UiIntegrationTests(unittest.TestCase):
         bar.set_camera_mode("monocular")
         self.assertIn("单目", bar.btn_camera_config.text())
         self.assertEqual(bar.btn_run.text(), "选择并运行")
+        self.assertFalse(hasattr(bar, "trigger_combo"))
+        self.assertEqual(bar.current_trigger_mode(), "continuous")
+        bar.set_realtime_active(True)
+        self.assertTrue(bar.cam_b_combo.isHidden())
+        bar.set_realtime_active(False)
 
         bar.set_busy_progress(True, done=3, total=7)
         self.assertFalse(bar.progress_bar.isHidden())
