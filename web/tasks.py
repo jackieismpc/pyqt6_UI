@@ -21,6 +21,7 @@ from app.backend_core import BackendCore, Stage1Result
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RESULTS_DIR = _PROJECT_ROOT / "data" / "results"
 UPLOADS_DIR = _PROJECT_ROOT / "data" / "web_uploads"
+MAX_TASK_HISTORY = 50
 
 
 def _safe_resolve(root: Path, relative: str) -> Path | None:
@@ -49,6 +50,7 @@ class TaskRecord:
     cancel_requested: bool = False
     output_dir: str = ""
     _options: dict = field(default_factory=dict, repr=False)
+    _cleanup_paths: list[Path] = field(default_factory=list, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def as_dict(self) -> dict:
@@ -79,18 +81,40 @@ class TaskManager:
         self._worker.start()
 
     # ---- 对外 API ----
-    def submit(self, input_path: str, input_type: str, options: Optional[dict] = None) -> TaskRecord:
+    def submit(
+        self,
+        input_path: str,
+        input_type: str,
+        options: Optional[dict] = None,
+        *,
+        cleanup_paths: Optional[list[Path]] = None,
+    ) -> TaskRecord:
         task = TaskRecord(
             id=uuid.uuid4().hex[:12],
             input_type=input_type,
             input_label=str(input_path),
             _options=options or {},
+            _cleanup_paths=[Path(p) for p in (cleanup_paths or [])],
         )
         with self._lock:
             self._tasks[task.id] = task
             self._order.append(task.id)
+            self._prune_history_locked()
         self._wakeup.set()
         return task
+
+    def _prune_history_locked(self) -> None:
+        """限制历史任务记录上限，避免 Web 长期运行内存无限增长。"""
+        if len(self._order) <= MAX_TASK_HISTORY:
+            return
+        removable = [
+            tid for tid in self._order
+            if self._tasks[tid].status in {"done", "failed", "cancelled"}
+        ]
+        excess = len(self._order) - MAX_TASK_HISTORY
+        for tid in removable[:excess]:
+            self._tasks.pop(tid, None)
+            self._order.remove(tid)
 
     def get(self, task_id: str) -> TaskRecord | None:
         with self._lock:
@@ -155,9 +179,15 @@ class TaskManager:
                 task.finished_at = time.time()
         finally:
             try:
-                backend.close()
+                # Web 场景下保留进程内 SAM2 / PiDiNet 缓存，避免每次请求重复加载权重
+                backend.close(release_models=False)
             except Exception:
                 pass
+            for path in task._cleanup_paths:
+                cleanup_upload(path)
+            task._cleanup_paths.clear()
+            with self._lock:
+                self._prune_history_locked()
 
     @staticmethod
     def _set_progress(task: TaskRecord, count: int) -> None:
@@ -192,12 +222,23 @@ def save_upload(filename: str, data: bytes) -> Path:
 
 
 def extract_zip(zip_path: Path) -> Path:
-    """解压 zip 到临时目录，返回包含图片的目录。"""
+    """安全解压 zip 到临时目录（校验 Zip Slip 路径穿越），返回包含图片的目录。"""
     import zipfile
 
     dest = Path(tempfile.mkdtemp(prefix="web_zip_"))
-    with zipfile.ZipFile(zip_path) as archive:
-        archive.extractall(dest)
+    dest_resolved = dest.resolve()
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            for member in archive.infolist():
+                target = (dest_resolved / member.filename).resolve()
+                try:
+                    target.relative_to(dest_resolved)
+                except ValueError as exc:
+                    raise ValueError(f"压缩包包含非法路径（疑似路径穿越）: {member.filename}") from exc
+            archive.extractall(dest_resolved)
+    except Exception:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
     # 若解压后只有一层目录，就提升那一层为输入目录
     children = [p for p in dest.iterdir() if p.is_dir()]
     if len(children) == 1 and not any(p.is_file() for p in dest.iterdir()):

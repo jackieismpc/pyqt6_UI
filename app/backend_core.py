@@ -342,6 +342,7 @@ class BackendCore:
         )
         if metric:
             result.metric = metric
+            self._refresh_geometry_preview_with_metric(result, metric)
         return result
 
     def run_stereo(
@@ -596,12 +597,29 @@ class BackendCore:
             )
         if metric:
             result.metric = metric
+            if not is_stereo_metric:
+                self._refresh_geometry_preview_with_metric(result, metric)
             constraints = metric.get("physical_constraints", {})
             if constraints.get("accepted_for_growth"):
                 self._realtime_previous_length_cm = float(
                     metric["dimensions_cm"]["length"]
                 )
         return result
+
+    @staticmethod
+    def _refresh_geometry_preview_with_metric(result: Stage1Result, metric: dict) -> None:
+        """当单目推算出公制尺寸后，用真实 cm / cm³ 重绘 3D 预览图。"""
+        if not result.geometry_preview or not result.aggregate_geometry:
+            return
+        try:
+            _ensure_backend_importable()
+            from crystalvol.io import _imwrite  # noqa: WPS433
+            from crystalvol.visualize import render_geometry_preview  # noqa: WPS433
+
+            preview_img = render_geometry_preview(result.aggregate_geometry, metric=metric)
+            _imwrite(Path(result.geometry_preview), preview_img)
+        except Exception:
+            logger.debug("公制 3D 预览图重绘失败（保留原预览）", exc_info=True)
 
     def realtime_count(self) -> int:
         if self._session is None:
@@ -617,10 +635,15 @@ class BackendCore:
         self._realtime_previous_length_cm = None
         self._realtime_pair_mode = False
 
-    def close(self) -> None:
-        """应用退出时释放实时会话和未保存的临时产物。"""
+    def close(self, *, release_models: bool = True) -> None:
+        """应用退出或任务结束时释放实时会话和未保存的临时产物。
+
+        release_models=False 时保留进程内 SAM2 / PiDiNet 模型缓存，供 Web 连续请求复用。
+        """
         self.end_realtime_session()
         self._cleanup_temporary_outputs()
+        if not release_models:
+            return
         try:
             _ensure_backend_importable()
             from crystalvol.edges import clear_deep_detector_cache  # noqa: WPS433

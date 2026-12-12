@@ -30,7 +30,7 @@ from PyQt6.QtWidgets import (
 from .backend_interface import BackendInterface
 from .camera_config import CameraConfig
 from .camera_params_dialog import CameraParamsDialog
-from .camera_scanner import CameraDevice, scan_cameras
+from .camera_scanner import CameraDevice
 from .controls import ControlBar
 from .growth_dialog import CrystalGrowthDialog
 from .image_panel import ImagePanel
@@ -63,6 +63,7 @@ class MainWindow(QMainWindow):
         self._rt_worker = None       # 实时线程（防 GC）
         self._scan_worker = None     # 异步摄像头扫描线程（防 GC）
         self._realtime = False       # 是否处于实时模式（实时时左面板为摄像头实时预览）
+        self._restart_realtime_after_stop = False  # 实时模式下切换相机后自动重启标记
         self._selected_camera_id: str = "0"  # 当前选中的摄像头
         self._active_camera_ids: list[str] = ["0"]
         self._last_input_path = ""  # 最近一次的输入路径（用于视频回放）
@@ -134,6 +135,7 @@ class MainWindow(QMainWindow):
         self.control_bar.cameraConfigRequested.connect(self._on_camera_config_requested)
         self.control_bar.sdkSettingsRequested.connect(self._on_sdk_settings_requested)
         self.control_bar.cameraChanged.connect(self._on_camera_changed)
+        self.control_bar.camerasSelectionChanged.connect(self._on_cameras_selection_changed)
         # 同步初始摄像头 ID（控制栏可能在信号连接前就填充了设备列表）
         self._on_camera_changed(self.control_bar.current_camera_id())
         self.result_bar.frameChanged.connect(self.on_frame_changed)
@@ -239,9 +241,10 @@ class MainWindow(QMainWindow):
         self.refresh_panels()
 
     def _on_growth_requested(self):
-        """打开晶体生长预测对话框。"""
+        """打开晶体生长预测对话框（优先使用实测公制尺寸）。"""
         geo = self.result.aggregate_geometry if self.result is not None else None
-        dlg = CrystalGrowthDialog(aggregate_geometry_px=geo, parent=self)
+        metric = self.result.metric if self.result is not None else None
+        dlg = CrystalGrowthDialog(aggregate_geometry_px=geo, metric=metric, parent=self)
         dlg.exec()
 
     def _on_camera_config_requested(self):
@@ -358,20 +361,25 @@ class MainWindow(QMainWindow):
             self._start_camera_scan_async(launch_realtime_after=False)
 
     def _on_camera_changed(self, device_id: str):
-        """用户切换了摄像头选择。"""
+        """用户切换了主摄像头选择。"""
         self._selected_camera_id = device_id
 
-    def _ensure_cameras_scanned(self):
-        """延迟扫描摄像头（仅首次调用时执行），避免启动时无用的设备枚举与 OpenCV 噪声。"""
-        if self._cameras_scanned:
-            return
-        self._cameras_scanned = True
-        try:
-            self._available_cameras = scan_cameras()
-        except Exception as exc:  # noqa: BLE001
-            self._available_cameras = []
-            self.control_bar.set_status(f"摄像头扫描失败：{exc}")
-        self.control_bar.set_cameras(self._available_cameras)
+    def _on_cameras_selection_changed(self, camera_ids: list[str]):
+        """实时模式下切换相机 A / 相机 B 时，平滑停止当前取流并以新相机重连。"""
+        if camera_ids:
+            self._selected_camera_id = camera_ids[0]
+        if (
+            self._realtime
+            and self._rt_worker is not None
+            and self._rt_worker.isRunning()
+            and camera_ids
+            and camera_ids != self._active_camera_ids
+        ):
+            self._restart_realtime_after_stop = True
+            self.control_bar.set_capture_enabled(False)
+            self.control_bar.set_status("正在切换摄像头…")
+            self.panel_raw.set_message("正在切换摄像头…")
+            self._rt_worker.stop()
 
     # ==================================================================
     # 一次性推理：视频 / 图片目录
@@ -787,28 +795,33 @@ class MainWindow(QMainWindow):
 
     def _stop_realtime(self):
         """请求结束实时会话。"""
+        self._restart_realtime_after_stop = False
         if self._rt_worker is not None and self._rt_worker.isRunning():
             self.control_bar.set_status("正在结束实时…")
             self._rt_worker.stop()
 
     def _on_rt_stopped(self):
-        """实时线程已停止：恢复常规布局。"""
+        """实时线程已停止：若是切换相机触发则自动重连，否则恢复常规布局。"""
         self._realtime = False
+        self._preview_busy = False
+        self._rt_worker = None
+        if self._restart_realtime_after_stop:
+            self._restart_realtime_after_stop = False
+            self._launch_realtime_with_scanned_cameras()
+            return
         self.control_bar.set_realtime_active(False)
         self.control_bar.set_run_enabled(True)
         count = self.control_bar.shot_counter.text()
         self.control_bar.set_status(f"实时已结束 · {count}")
-        # 清理预览状态
-        self._preview_busy = False
         # 恢复面板：如果有之前的结果就展示，否则显示空白
         if self.result is not None and self.result.frames:
             self.refresh_panels()
         else:
             self._show_blank_panels()
-        self._rt_worker = None
 
     def closeEvent(self, event):
         """关闭窗口时确保摄像头线程退出。"""
+        self._restart_realtime_after_stop = False
         self.panel_raw.stop()
         self.panel_preprocess.stop()
         self.panel_geometry.stop()

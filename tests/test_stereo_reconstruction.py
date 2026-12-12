@@ -193,6 +193,23 @@ class StereoReconstructionTests(unittest.TestCase):
             self.assertAlmostEqual(loaded.baseline_m, 0.12, places=6)
             self.assertAlmostEqual(loaded.convergence_angle_deg, 0.0, places=4)
 
+    def test_swapped_left_right_cameras_emits_diagnostic_warning(self) -> None:
+        stereo = _make_virtual_stereo(baseline_mm=140.0, angle_deg=0.0)
+        geom = build_stereo_geometry(stereo, (800, 600))
+        verts = _crystal_vertices_camera_frame(0.10, 0.08, 0.14, 0.05, 0.02, 0.09, 0.80, yaw=0.0)
+        mask_l, edge_l = _render_projected_mask(geom.P_left, verts, 800, 600)
+        mask_r, edge_r = _render_projected_mask(geom.P_right, verts, 800, 600)
+        wf_l = _wireframe_from_mask(mask_l, edge_l)
+        wf_r = _wireframe_from_mask(mask_r, edge_r)
+
+        # 故意把右图当左图、左图当右图输入，触发负视差/接反诊断告警
+        pr = reconstruct_stereo_pair(wf_r, wf_l, geom, left_mask_full=mask_r, right_mask_full=mask_l)
+        self.assertFalse(pr.valid)
+        self.assertTrue(
+            any("负视差" in w or "选反" in w for w in pr.warnings),
+            f"未触发左右相机接反提示: {pr.warnings}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

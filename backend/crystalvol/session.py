@@ -152,8 +152,14 @@ class Stage1Session:
         if self.stereo_pair_results:
             stereo_metric = consolidate_stereo_pairs(self.stereo_pair_results)
             if stereo_metric:
+                from .visualize import render_geometry_preview
+
                 summary["metric"] = stereo_metric
                 summary["stereo_metrics"] = stereo_metric.get("stereo_metrics", {})
+                _imwrite(
+                    str(self.layout.geometry_preview()),
+                    render_geometry_preview(summary["geometry_px"], metric=stereo_metric),
+                )
         self.layout.result_json().write_text(
             json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
         )

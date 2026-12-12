@@ -38,7 +38,8 @@ class ControlBar(QWidget):
     # 生长预测
     growthRequested = pyqtSignal()
     # 摄像头选择（实时模式）
-    cameraChanged = pyqtSignal(str)  # device_id
+    cameraChanged = pyqtSignal(str)  # device_id（主相机）
+    camerasSelectionChanged = pyqtSignal(list)  # list[str]，主/辅相机切换时发出
     # 首帧预选：打开/关闭人工锚定区域
     preselectionRequested = pyqtSignal()
     preselectionCleared = pyqtSignal()
@@ -56,8 +57,8 @@ class ControlBar(QWidget):
         self.setObjectName("controlBar")
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(14, 10, 14, 10)
-        layout.setSpacing(12)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(8)
 
         # 左侧：一句轻描述
         self.section_label = QLabel("输入")
@@ -149,20 +150,22 @@ class ControlBar(QWidget):
         layout.addWidget(self.btn_sdk_settings)
 
         # ---- 实时专用控件（默认隐藏，实时会话激活时显示）----
+        self._populating_cameras = False
         self.cam_label = QLabel("相机A")
         self.cam_label.setObjectName("panelSecondary")
         self.cam_combo = QComboBox()
-        self.cam_combo.setMinimumWidth(180)
-        self.cam_combo.setToolTip("选择单相机或双相机的左/主相机")
-        self.cam_combo.currentIndexChanged.connect(
-            lambda: self.cameraChanged.emit(self.current_camera_id())
-        )
+        self.cam_combo.setMinimumWidth(145)
+        self.cam_combo.setMaximumWidth(210)
+        self.cam_combo.setToolTip("选择单相机或双相机的左/主相机（实时模式下切换将自动重连）")
+        self.cam_combo.currentIndexChanged.connect(self._on_camera_selection_changed)
 
         self.cam_b_label = QLabel("相机B")
         self.cam_b_label.setObjectName("panelSecondary")
         self.cam_b_combo = QComboBox()
-        self.cam_b_combo.setMinimumWidth(180)
-        self.cam_b_combo.setToolTip("双相机模式选择右/辅相机；选择不启用则为单相机")
+        self.cam_b_combo.setMinimumWidth(145)
+        self.cam_b_combo.setMaximumWidth(210)
+        self.cam_b_combo.setToolTip("双相机模式选择右/辅相机；选择不启用则为单相机（实时模式下切换将自动重连）")
+        self.cam_b_combo.currentIndexChanged.connect(self._on_camera_selection_changed)
 
         self.shots_label = QLabel("目标张数")
         self.shots_label.setObjectName("panelSecondary")
@@ -257,23 +260,33 @@ class ControlBar(QWidget):
         return "continuous"
 
     # ---- 状态设置 ----
+    def _on_camera_selection_changed(self):
+        if self._populating_cameras:
+            return
+        self.cameraChanged.emit(self.current_camera_id())
+        self.camerasSelectionChanged.emit(self.current_camera_ids())
+
     def _populate_cameras(self, cameras: list[CameraDevice] | None):
         """填充摄像头下拉列表。"""
-        self.cam_combo.clear()
-        self.cam_b_combo.clear()
-        self.cam_b_combo.addItem("不启用第二相机", "")
-        if not cameras:
-            self.cam_combo.addItem("未检测到摄像头", "")
-            self.cam_combo.setEnabled(False)
-            self.cam_b_combo.setEnabled(False)
-            return
-        for cam in cameras:
-            self.cam_combo.addItem(cam.label, cam.device_id)
-            self.cam_b_combo.addItem(cam.label, cam.device_id)
-        self.cam_combo.setEnabled(True)
-        self.cam_b_combo.setEnabled(True)
-        if self.cam_b_combo.count() > 2:
-            self.cam_b_combo.setCurrentIndex(2)
+        self._populating_cameras = True
+        try:
+            self.cam_combo.clear()
+            self.cam_b_combo.clear()
+            self.cam_b_combo.addItem("不启用第二相机", "")
+            if not cameras:
+                self.cam_combo.addItem("未检测到摄像头", "")
+                self.cam_combo.setEnabled(False)
+                self.cam_b_combo.setEnabled(False)
+                return
+            for cam in cameras:
+                self.cam_combo.addItem(cam.label, cam.device_id)
+                self.cam_b_combo.addItem(cam.label, cam.device_id)
+            self.cam_combo.setEnabled(True)
+            self.cam_b_combo.setEnabled(True)
+            if self.cam_b_combo.count() > 2:
+                self.cam_b_combo.setCurrentIndex(2)
+        finally:
+            self._populating_cameras = False
 
     def current_camera_id(self) -> str:
         """返回当前选中的摄像头 device_id。"""
@@ -288,8 +301,9 @@ class ControlBar(QWidget):
         return [first, second] if second and second != first else [first]
 
     def set_status(self, text: str):
-        """更新右侧状态标签文本。"""
+        """更新右侧状态标签文本并同步悬停提示，避免窄屏截断看不清。"""
         self.status_label.setText(text)
+        self.status_label.setToolTip(text)
 
     def set_camera_mode(self, mode: str):
         """按当前运行模式（monocular / stereo）同步顶部控件文字与可见性。"""

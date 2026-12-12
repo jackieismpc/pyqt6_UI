@@ -298,17 +298,52 @@ class StressAndMemoryTests(unittest.TestCase):
             self.assertIn("磁盘剩余空间不足", str(ctx.exception))
 
     def test_segmenter_cache_reuses_instance_and_clears_cleanly(self) -> None:
-        from backend.crystalvol.segmentation import clear_segmenter_cache, get_cached_segmenter
+        _ensure_backend_importable()
+        from crystalvol.config import SegmentationConfig as BackendSegConfig
+        from crystalvol.segmentation import clear_segmenter_cache, get_cached_segmenter
+        from app.backend_core import BackendCore
 
         clear_segmenter_cache()
-        cfg = SegmentationConfig(enable=True, device="cpu")
+        cfg = BackendSegConfig(enable=True, device="cpu")
         seg1 = get_cached_segmenter(cfg)
         seg2 = get_cached_segmenter(cfg)
         self.assertIs(seg1, seg2)
-        clear_segmenter_cache()
+
+        # release_models=False 应保留模型缓存（供 Web 连续请求复用）
+        core = BackendCore()
+        core.close(release_models=False)
+        seg_after_soft = get_cached_segmenter(cfg)
+        self.assertIs(seg1, seg_after_soft)
+
+        # release_models=True 应彻底释放模型缓存
+        core.close(release_models=True)
         seg3 = get_cached_segmenter(cfg)
         self.assertIsNot(seg1, seg3)
         clear_segmenter_cache()
+
+    def test_web_extract_zip_rejects_zip_slip_and_task_history_is_capped(self) -> None:
+        import zipfile
+        from web.tasks import MAX_TASK_HISTORY, TaskManager, TaskRecord, extract_zip
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_zip = Path(tmp) / "evil.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("../escape.txt", "boom")
+            with self.assertRaises(ValueError) as ctx:
+                extract_zip(bad_zip)
+            self.assertIn("路径穿越", str(ctx.exception))
+
+        # 验证任务历史修剪逻辑不会无限累积
+        mgr = TaskManager.__new__(TaskManager)
+        mgr._tasks = {}  # noqa: SLF001
+        mgr._order = []  # noqa: SLF001
+        for i in range(MAX_TASK_HISTORY + 15):
+            tid = f"t{i}"
+            mgr._tasks[tid] = TaskRecord(id=tid, input_type="dir", input_label="/tmp", status="done")  # noqa: SLF001
+            mgr._order.append(tid)  # noqa: SLF001
+        mgr._prune_history_locked()  # noqa: SLF001
+        self.assertEqual(len(mgr._order), MAX_TASK_HISTORY)  # noqa: SLF001
+        self.assertEqual(len(mgr._tasks), MAX_TASK_HISTORY)  # noqa: SLF001
 
 
 if __name__ == "__main__":

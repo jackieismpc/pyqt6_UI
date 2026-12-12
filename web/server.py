@@ -88,15 +88,28 @@ async def create_task(
             raise HTTPException(400, "video 类型需要上传视频文件")
         data = await file.read()
         saved = task_queue.save_upload(file.filename or "video.mp4", data)
-        task = task_queue.get_manager().submit(str(saved), "video", options)
+        task = task_queue.get_manager().submit(
+            str(saved), "video", options, cleanup_paths=[saved]
+        )
         return {"task": task.as_dict()}
     if input_type == "zip":
         if file is None:
             raise HTTPException(400, "zip 类型需要上传压缩包")
         data = await file.read()
         saved = task_queue.save_upload(file.filename or "images.zip", data)
-        extracted = task_queue.extract_zip(saved)
-        task = task_queue.get_manager().submit(str(extracted), "dir", options)
+        try:
+            extracted = task_queue.extract_zip(saved)
+        except Exception as exc:  # noqa: BLE001
+            task_queue.cleanup_upload(saved)
+            raise HTTPException(400, f"压缩包解压失败: {exc}") from exc
+        extract_root = (
+            extracted.parent
+            if extracted.parent.name.startswith("web_zip_")
+            else extracted
+        )
+        task = task_queue.get_manager().submit(
+            str(extracted), "dir", options, cleanup_paths=[saved, extract_root]
+        )
         return {"task": task.as_dict()}
     if input_type == "path":
         if not path:
@@ -216,7 +229,7 @@ class CameraManager:
     def end_session(self) -> None:
         if self._backend is not None:
             self._backend.end_realtime_session()
-            self._backend.close()
+            self._backend.close(release_models=False)
             self._backend = None
         self._session_started = False
         with self._lock:
@@ -247,7 +260,19 @@ async def camera_stream():
                 if not ok:
                     break
                 _cameras.set_frame(frame)
-                ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                # 实时预览下采样到 <= 640 px，避免大尺寸原始帧占用内存与网络带宽
+                h, w = frame.shape[:2]
+                max_side = max(h, w)
+                if max_side > 640:
+                    scale = 640.0 / float(max_side)
+                    preview = cv2.resize(
+                        frame,
+                        (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                else:
+                    preview = frame
+                ok, jpeg = cv2.imencode(".jpg", preview, [cv2.IMWRITE_JPEG_QUALITY, 78])
                 if not ok:
                     continue
                 yield (

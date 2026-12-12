@@ -215,6 +215,60 @@ QSplitter::handle {{
     background-color: transparent;
 }}
 
+/* ---- 进度条 ---- */
+QProgressBar {{
+    background-color: {FIELD};
+    border: 1px solid {HAIRLINE};
+    border-radius: 5px;
+    height: 8px;
+    text-align: center;
+}}
+
+QProgressBar::chunk {{
+    background-color: {ACCENT};
+    border-radius: 4px;
+}}
+
+/* ---- 滑块 ---- */
+QSlider::groove:horizontal {{
+    height: 4px;
+    background: {HAIRLINE};
+    border-radius: 2px;
+}}
+
+QSlider::sub-page:horizontal {{
+    background: {ACCENT};
+    border-radius: 2px;
+}}
+
+QSlider::handle:horizontal {{
+    background: {CARD};
+    border: 1.5px solid {ACCENT};
+    width: 14px;
+    height: 14px;
+    margin: -6px 0;
+    border-radius: 8px;
+}}
+
+QSlider::handle:horizontal:hover {{
+    background: {ACCENT};
+}}
+
+/* ---- 文本输入框 ---- */
+QLineEdit {{
+    background-color: {FIELD};
+    color: {TEXT};
+    border: 1px solid {HAIRLINE};
+    border-radius: 8px;
+    padding: 5px 10px;
+    min-height: 22px;
+}}
+
+QLineEdit:focus {{
+    border-color: {ACCENT};
+    background-color: {CARD};
+}}
+
 QToolTip {{
     background-color: {TEXT};
     color: #ffffff;

@@ -432,9 +432,17 @@ def reconstruct_stereo_pair(
     all_r = np.vstack([key_r, cl_r]) if len(cl_r) else key_r
 
     pts_3d = triangulate_points(geom.P_left, geom.P_right, all_l, all_r)
-    valid_z = np.isfinite(pts_3d).all(axis=1) & (pts_3d[:, 2] > 0.05) & (pts_3d[:, 2] < 20.0)
+    finite_mask = np.isfinite(pts_3d).all(axis=1)
+    valid_z = finite_mask & (pts_3d[:, 2] > 0.05) & (pts_3d[:, 2] < 20.0)
     if int(np.count_nonzero(valid_z)) < 2:
-        warnings.append("双目三角化深度无效（视差非正或超出合理工作距离 0.05–20 m）。")
+        neg_z = finite_mask & (pts_3d[:, 2] < -0.05)
+        if int(np.count_nonzero(neg_z)) >= 2:
+            warnings.append(
+                "检测到负视差（三角化深度为负），疑似左/右相机顺序选反；"
+                "请在实时控制栏互换相机 A 与相机 B，或检查双目标定与左右输入目录顺序。"
+            )
+        else:
+            warnings.append("双目三角化深度无效（视差非正或超出合理工作距离 0.05–20 m）。")
         return _invalid_pair_result(pair_name, geom, warnings, epipolar_error_px=epipolar_error_px)
 
     key_3d = pts_3d[:3]
@@ -1051,8 +1059,14 @@ def run_stereo_batch(
 
     stereo_metric = consolidate_stereo_pairs(pair_results)
     if stereo_metric:
+        from .visualize import render_geometry_preview
+
         summary["metric"] = stereo_metric
         summary["stereo_metrics"] = stereo_metric.get("stereo_metrics", {})
+        _imwrite(
+            str(layout.geometry_preview()),
+            render_geometry_preview(summary["geometry_px"], metric=stereo_metric),
+        )
     summary["failed_pairs"] = failed_pairs
     summary["stereo_pairs"] = [
         {
