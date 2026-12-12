@@ -1,9 +1,6 @@
-from .cli import main
+"""python -m calibration 入口，统一转发到 hkcamera 采集与棋盘格标定 CLI。"""
 
+from .capture import main
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(main())
-    except Exception as exc:
-        print(f"[calibration][ERROR] {exc}")
-        raise SystemExit(2)
+    raise SystemExit(main())

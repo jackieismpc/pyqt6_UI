@@ -46,6 +46,7 @@ def _run_gui(argv: list[str]) -> int:
     from PyQt6.QtWidgets import QApplication, QMessageBox
 
     from app.backend_interface import BackendInterface
+    from app.camera_config import load_default_camera_config
     from app.logging_setup import install_exception_hooks, setup_logging
     from app.startup_dialog import StartupDialog
     from app.theme import apply_theme
@@ -59,8 +60,9 @@ def _run_gui(argv: list[str]) -> int:
 
     install_exception_hooks(on_gui_error=_show_gui_error, log_path=log_path)
 
-    # 由后端加载相机参数；前端只接收轻量摘要和用户选择。
-    parameter_service = BackendInterface()
+    # 自动读取最新棋盘格标定参数；前端只接收轻量摘要和用户确认。
+    auto_config, _ = load_default_camera_config()
+    parameter_service = BackendInterface(camera_config=auto_config)
     try:
         parameter_summary = parameter_service.camera_parameter_summary()
     except Exception as exc:  # noqa: BLE001
@@ -73,7 +75,10 @@ def _run_gui(argv: list[str]) -> int:
         )
         parameter_summary = {"extrinsics": []}
 
-    dlg = StartupDialog(parameter_summary=parameter_summary)
+    dlg = StartupDialog(
+        parameter_summary=parameter_summary,
+        initial_config=auto_config,
+    )
     if dlg.exec() != StartupDialog.DialogCode.Accepted:
         return 0
     camera_config = dlg.get_config()

@@ -4,22 +4,24 @@
 
 ## 顶层结构
 
-业务运行时只保留五个顶层目录：
+项目按职责清晰拆分为六个顶层模块：
 
 ```text
 pyqt6_UI/
-├── app/          PyQt6 前端
-├── backend/      crystalvol 算法后端、默认参数、Git LFS 权重
-├── calibration/  相机标定命令行子项目
-├── params/       用户标定后的参数（默认运行时优先读取）
-└── data/         原始数据、标定图、临时文件和运行结果（不进 Git）
+├── app/          PyQt6 桌面前端（交互界面、后台线程、错误恢复）
+├── web/          FastAPI Web 服务（无桌面环境自动启用）
+├── hikrobot/     共享海康 MVS SDK 二次开发层（SDK 路径探测、ABI 校验 ctypes 绑定、相机封装；app 与 calibration 共同复用）
+├── backend/      crystalvol 单/双目算法后端、默认参数、Git LFS 权重
+├── calibration/  普通黑白棋盘格单/双目标定与采集子系统（集成自 hkcamera，标定完成自动同步到 params/）
+├── params/       标定生成的运行参数（camera_parameters.json / stereo_camera_parameters.json，启动自动加载）
+└── data/         原始数据、标定采集与结果、运行产物（不进 Git）
 ```
 
 每个目录的详细说明：
 
 - [app/README.md](app/README.md)：界面、后台线程、摄像头和错误恢复。
 - [backend/README.md](backend/README.md)：算法流水线、后端 CLI、输出和性能参数。
-- [calibration/README.md](calibration/README.md)：ChArUco、内参和单图外参命令。
+- [calibration/README.md](calibration/README.md)：海康 SDK 拍照/录像与普通黑白棋盘格单/双目标定命令（标定后自动同步软件参数）。
 - [params/README.md](params/README.md)：统一相机参数 JSON schema 和加载优先级。
 - [data/README.md](data/README.md)：原始数据与结果的目录约定。
 
@@ -108,110 +110,48 @@ Linux/macOS 首次使用时执行一次 `chmod +x start_offline.sh`；之后即�
 3. 项目参数 `params/camera_parameters.json`；
 4. 后端默认参数 `backend/crystalvol/defaults/camera_parameters.json`。
 
-因此，标定完成后把输出放在 `params/camera_parameters.json` 即可让前端和后端共同使用；也可以用显式路径临时测试。只有确认稳定的参数才使用 `--update-default` 写入后端默认方案。统一格式是当前版本唯一支持的 JSON schema，不能再传旧 TXT 文件。
+因此，标定完成后会自动生成 `params/camera_parameters.json` / `params/stereo_camera_parameters.json` 并记录到 `params/local_settings.json`，主软件启动时自动加载，无需手动选择参数文件。
 
-## 相机标定快速开始
+## 相机标定快速开始（普通黑白棋盘格）
 
-下面的命令在项目根目录执行。也可以把 `uv run` 换成已激活虚拟环境中的 `python`。
+项目已完整集成 `hkcamera` 海康 SDK 采集与 OpenCV 普通黑白棋盘格标定流程。所有命令在项目根目录通过 `uv run python -m calibration` 执行。
 
-### 1. 生成 ChArUco 标定板
+### 1. 准备普通黑白棋盘格
 
-项目默认使用 OpenCV 官方 ChArUco 示例：7 行、5 列方格，30 mm 方格边长、15 mm marker、`DICT_5X5_100` 字典。项目命令统一使用**列 x 行**，因此官方示例写成 `5x7`；也可以使用无歧义的 `--columns 5 --rows 7`。ChArUco 的尺寸是方格数，不是内角点数：
+确认三个参数：`--cols`（内角点列数，非方格数）、`--rows`（内角点行数）、`--square-mm`（实测单格边长，毫米），并将棋盘格平整贴于硬板。
 
-```bash
-uv run python -m calibration board \
-  --type charuco \
-  --columns 5 \
-  --rows 7 \
-  --square-size 30 \
-  --marker-length 15 \
-  --dictionary DICT_5X5_100 \
-  --unit mm \
-  --paper a4 \
-  --orientation portrait \
-  --dpi 300 \
-  --output data/calibration/charuco_a4.svg
-```
-
-命令同时生成同名 `.json` 元数据。A4 页面是 210×297 mm 竖版，标定板本体是 150×210 mm；打印时必须选择“实际大小/100%”，关闭“适应页面”。SVG 是打印主文件，PNG 仅用于预览或不支持 SVG 的打印流程。若确实要使用棋盘格，必须显式加入 `--type chessboard`；全部参数见 [calibration/README.md](calibration/README.md)。
-
-### 2. 用图片目录标定内参
-
-目录内图片应为同一块标定板在不同位置、距离和角度的拍摄，建议至少 15 张，覆盖画面四角和不同倾角；所有图片必须分辨率和宽高比一致。
+### 2. 使用海康 SDK 采集无损棋盘格照片（约 20–30 张/对）
 
 ```bash
-uv run python -m calibration intrinsics data/calibration/intrinsics \
-  --type charuco \
-  --columns 5 \
-  --rows 7 \
-  --square-size 30 \
-  --marker-length 15 \
-  --dictionary DICT_5X5_100 \
-  --unit mm \
-  --output params/camera_parameters.json \
-  --debug-dir data/calibration/intrinsics_debug
+# 单目采集
+uv run python -m calibration single \
+  --label 单目标定 --exposure-us 10000 --count 30 --interactive
+
+# 双目同步采集（自动按 SN 区分 left / right）
+uv run python -m calibration stereo \
+  --label 双目标定 --exposure-us 10000 --count 30 --interactive
 ```
 
-如果使用当前相机的镜头标称焦距和像元尺寸，可以把它们作为物理初始值传给 OpenCV：
+### 3. 一键标定并自动同步到主软件
 
 ```bash
-uv run python -m calibration intrinsics data/calibration/intrinsics \
-  --type charuco --columns 5 --rows 7 \
-  --square-size 30 --marker-length 15 --dictionary DICT_5X5_100 \
-  --focal-length-mm 8 --pixel-size-um 4.5 \
-  --output params/camera_parameters.json
+# 单目标定（自动写入 params/camera_parameters.json 并设为单目默认）
+uv run python -m calibration calibrate \
+  --input data/calibration_capture/单目标定 \
+  --cols 7 --rows 6 --square-mm 20 \
+  --world-frame average-board
+
+# 双目标定（自动写入 params/stereo_camera_parameters.json 与 params/camera_parameters.json 并设为双目默认）
+uv run python -m calibration calibrate \
+  --input data/calibration_capture/双目标定 \
+  --cols 7 --rows 6 --square-mm 20 \
+  --world-frame average-board
 ```
 
-这里的 `8 mm` 只作为初始猜测，默认仍允许 OpenCV 根据图片优化有效焦距；不要因为镜筒标的是 8 mm 就直接固定它。只有镜头型号、对焦位置和像元尺寸都已确认，并且实测结果与 8 mm 一致时，才额外使用 `--fix-focal-length`。调整手动对焦环后应重新标定，不能继续复用旧内参。
-
-程序使用 OpenCV `CharucoDetector`、`Board.matchImagePoints` 和 `calibrateCameraExtended`，默认按单视图重投影误差剔除明显异常图，输出内参、畸变、每张图的外参、重投影误差和接受/剔除列表。
-
-如果提示有效标定图为 0，先检查生成板时的列、行、方格边长、marker 边长和字典是否完全一致。旋转同一块板不需要交换列行。旧版项目生成的 `7x5 + marker-length=22` 图片不能与新的官方 `5x7 + marker-length=15` 规格混用，应重新打印和拍摄。
-
-命令顺序只能保证计算流程正确，不能保证输入数据一定能得到准确参数。必须同时检查有效图片数量、画面覆盖、角点检测调试图、`reprojection_error_px`、`per_view_errors_px` 和剔除列表；重投影误差约 10 px 的结果不能安装为默认参数。
-
-### 标定拍摄要求和相机状态
-
-本项目推荐相机刚性固定、移动标定板。标定只依赖相机与标定板的相对姿态变化；如果移动相机也可以，但每次曝光时必须保持相机和标定板静止。
-
-- 使用与生产运行完全相同的分辨率、宽高比、ROI/crop、像素 binning 和镜头安装方式；改变这些项目后要重新标定或换用对应参数文件。
-- 固定焦距/变焦位置、对焦位置、镜头与相机的机械连接；自动对焦必须关闭或锁定。变焦和对焦位置变化会改变内参，不能共用一份参数。
-- 光圈通常不会直接改变理想针孔模型的内参，但会改变清晰度、景深，并可能引起 focus breathing。工程上应固定为生产光圈；如果更换光圈后重新对焦或镜头光学组件发生移动，应重新验证或标定。
-- 自动曝光、自动增益、自动白平衡通常不会改变几何内参，但曝光过暗、过曝、噪声或运动模糊会降低角点精度。工业环境建议固定曝光/增益/白平衡；允许自动曝光时应限制范围并保证每帧板面清晰。
-- 不要只在一个距离、一个画面中心位置拍摄。建议 20–30 张，覆盖中心、四角和边缘，并包含近/中/远距离以及不同水平和俯仰倾角；标定板完整可见、平整、无反光和运动模糊。近景可让板覆盖约 40%–80% 的图像高度，远景也必须保留足够大的 marker。
-- 标定板应固定在刚性平面上。A4 是打印页面尺寸，不要求相机画面中的标定板占满画面；要求的是方格物理尺寸正确、每张照片中清晰可见。
-
-### 3. 用单张图片求外参
-
-内参已经生成后，用一张能完整检测标定板的图片求该拍摄位置的外参：
-
-```bash
-uv run python -m calibration extrinsics \
-  --image data/calibration/pose/center.png \
-  --parameters params/camera_parameters.json \
-  --type charuco \
-  --columns 5 \
-  --rows 7 \
-  --square-size 30 \
-  --marker-length 15 \
-  --dictionary DICT_5X5_100 \
-  --unit mm \
-  --pose-method iterative \
-  --object-center 0 0 0 \
-  --debug-output data/calibration/pose/center_axes.png \
-  --output params/camera_parameters_with_extrinsic.json
-```
-
-`--object-center X Y Z` 表示“标定板坐标原点到晶体中心”的偏移，单位与标定板相同；如果已知相机到晶体中心距离，可加 `--expected-distance` 和 `--distance-tolerance` 做几何校验。`--pose-method` 可选 `iterative`、`ippe`、`ransac`，默认 iterative，并默认使用 `solvePnPRefineLM` 做位姿细化。若希望保留输入文件已有外参，再加 `--append`。
-
-确认输出无误后，可显式安装为后端默认参数：
-
-```bash
-uv run python -m calibration install-default \
-  --parameters params/camera_parameters_with_extrinsic.json
-```
-
-也可以在 `intrinsics` 或 `extrinsics` 命令末尾直接使用 `--update-default`，但这会覆盖 `backend/crystalvol/defaults/camera_parameters.json`，应在确认重投影误差和距离校验通过后再使用。实现对齐 OpenCV 官方流程，参考：[标定板生成](https://docs.opencv.org/4.x/da/d0d/tutorial_camera_calibration_pattern.html)、[ChArUco 检测](https://docs.opencv.org/4.x/df/d4a/tutorial_charuco_detection.html) 和 [calib3d](https://docs.opencv.org/4.x/d9/d0c/group__calib3d.html)。
+标定通过后：
+- 完整归档（`calibration.json`、`calibration.npz`、`report.json`、`corners/` 角点检查图）保存在 `data/calibration_results/<时间戳>/`；
+- 软件参数已**自动同步**到 `params/`，直接运行 `uv run python main.py` 即可自动加载对应单目/双目模式与标定参数，无需手动选择。
+- 单独更新参考外参（`pose`）、切换历史标定（`apply`）与录像（`record`）详见 [calibration/README.md](calibration/README.md)。
 
 ## 后端独立运行
 

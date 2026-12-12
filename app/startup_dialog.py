@@ -25,7 +25,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from .camera_config import CameraConfig
+from .camera_config import CameraConfig, load_default_camera_config
 from .sdk_config import setup_mvs_runtime
 from .sdk_settings_dialog import SdkSettingsDialog, format_sdk_status_text
 
@@ -45,7 +45,10 @@ class StartupDialog(QDialog):
         self.setStyleSheet("background-color: #f5f5f7;")
 
         self._summary = parameter_summary or {"extrinsics": []}
-        self._initial_config = initial_config
+        auto_cfg, auto_profile = load_default_camera_config()
+        self._initial_config = initial_config if initial_config is not None else auto_cfg
+        self._auto_profile = auto_profile
+        self._parameter_path = self._initial_config.parameter_path if self._initial_config else None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 22, 28, 22)
@@ -64,6 +67,21 @@ class StartupDialog(QDialog):
         desc.setWordWrap(True)
         desc.setStyleSheet("font-size: 12px; color: #86868b;")
         root.addWidget(desc)
+
+        if self._auto_profile is not None:
+            mode_label = "双目 3D" if self._auto_profile.get("mode") == "stereo" else "单目"
+            parts = [f"已自动加载最新棋盘格标定：{mode_label}"]
+            if self._auto_profile.get("baseline_mm"):
+                parts.append(f"基线 {float(self._auto_profile['baseline_mm']):.1f} mm")
+            if self._auto_profile.get("rms_px") is not None:
+                parts.append(f"RMS {float(self._auto_profile['rms_px']):.2f} px")
+            cal_banner = QLabel(" · ".join(parts))
+            cal_banner.setWordWrap(True)
+            cal_banner.setStyleSheet(
+                "font-size: 12px; color: #1b7f37; background-color: #eaf7ee; "
+                "border: 1px solid #ccebd5; border-radius: 8px; padding: 6px 10px;"
+            )
+            root.addWidget(cal_banner)
 
         form = QFormLayout()
         form.setSpacing(14)
@@ -246,5 +264,6 @@ class StartupDialog(QDialog):
                 if self._anchor_check.isChecked()
                 else "length"
             ),
+            parameter_path=self._parameter_path,
             stereo_parameter_path=stereo_path if self._mode_combo.currentData() == "stereo" else None,
         )

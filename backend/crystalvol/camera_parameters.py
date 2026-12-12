@@ -181,7 +181,8 @@ def resolve_stereo_parameters_path(
     if project_path.is_file():
         return project_path
     raise FileNotFoundError(
-        "未找到双目标定文件：请先运行 `uv run python -m calibration stereo` 生成 "
+        "未找到双目标定文件：请先运行 `uv run python -m calibration calibrate --input <双目采集目录> "
+        "--cols <内角点列> --rows <内角点行> --square-mm <方格毫米>` 生成并自动同步 "
         "params/stereo_camera_parameters.json，或显式指定路径。"
     )
 
