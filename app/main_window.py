@@ -277,9 +277,17 @@ class MainWindow(QMainWindow):
         dlg = CameraParamsDialog(
             camera_ids=self._active_camera_ids,
             apply_callback=self._rt_worker.request_param_update,
+            summaries_callback=self._rt_worker.get_camera_summaries,
             parent=self,
         )
-        dlg.exec()
+        self._rt_worker.paramUpdated.connect(dlg.set_feedback)
+        try:
+            dlg.exec()
+        finally:
+            try:
+                self._rt_worker.paramUpdated.disconnect(dlg.set_feedback)
+            except Exception:
+                pass
 
     def _on_open_output_dir(self):
         """在系统文件管理器中打开当前结果输出目录。"""
@@ -598,6 +606,7 @@ class MainWindow(QMainWindow):
         self._rt_worker.cameraOpened.connect(self._on_camera_opened)
         self._rt_worker.processingStarted.connect(self._on_rt_processing_started)
         self._rt_worker.shotProcessed.connect(self._on_shot_processed)
+        self._rt_worker.paramUpdated.connect(self.control_bar.set_status)
         self._rt_worker.error.connect(self._on_rt_error)
         self._rt_worker.stopped.connect(self._on_rt_stopped)
         self._rt_worker.finished.connect(self._rt_worker.deleteLater)

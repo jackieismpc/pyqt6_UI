@@ -76,13 +76,17 @@ class ScaledImageLabel(QLabel):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._show_placeholder()
 
+    def _set_style_role(self, role_name: str):
+        """仅在样式角色实际变化时触发 unpolish/polish，避免 15 FPS 预览时每帧重算样式表。"""
+        if self.objectName() != role_name:
+            self.setObjectName(role_name)
+            self.style().unpolish(self)
+            self.style().polish(self)
+
     def _show_placeholder(self, text: str = "（无图像）"):
         """显示占位文字（无图 / 等待 / 推理中等状态）。"""
         self._original_pixmap = None
-        self.setObjectName("imagePlaceholder")
-        # 触发样式重新计算
-        self.style().unpolish(self)
-        self.style().polish(self)
+        self._set_style_role("imagePlaceholder")
         super().setPixmap(QPixmap())
         self.setText(text)
 
@@ -114,10 +118,9 @@ class ScaledImageLabel(QLabel):
         h, w = array.shape[:2]
         # Format_BGR888：零拷贝，无需把 BGR 转 RGB
         qimg = QImage(array.data, w, h, 3 * w, QImage.Format.Format_BGR888)
-        self.setObjectName("scaledImageLabel")
-        self.style().unpolish(self)
-        self.style().polish(self)
-        self.setText("")
+        self._set_style_role("scaledImageLabel")
+        if self.text():
+            self.setText("")
         self._original_pixmap = QPixmap.fromImage(qimg)
         self._update_scaled_pixmap()
 
@@ -140,10 +143,9 @@ class ScaledImageLabel(QLabel):
             self._show_placeholder()
             return
 
-        self.setObjectName("scaledImageLabel")
-        self.style().unpolish(self)
-        self.style().polish(self)
-        self.setText("")
+        self._set_style_role("scaledImageLabel")
+        if self.text():
+            self.setText("")
         self._original_pixmap = pixmap
         self._update_scaled_pixmap()
 

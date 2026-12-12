@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import gc
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -156,6 +157,8 @@ class Stage1Session:
         self.layout.result_json().write_text(
             json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        if self._total_count > 0 and self._total_count % 20 == 0:
+            gc.collect()
         log(f"实时增量：已并入第 {self._total_count} 张图像，"
             f"当前双视图组数={self._pair_count}，"
             f"volume_px3={summary['geometry_px']['volume_px3']:.3e}")

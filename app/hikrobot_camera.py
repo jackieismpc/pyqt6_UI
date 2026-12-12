@@ -61,7 +61,7 @@ def _mvs_imports() -> dict[str, Any]:
         MVCC_INTVALUE,
         MvCamera,
     )
-    from ctypes import POINTER, byref, cast, c_ubyte
+    from ctypes import POINTER, byref, cast, c_bool, c_ubyte
 
     return {
         "MvCamera": MvCamera,
@@ -76,6 +76,7 @@ def _mvs_imports() -> dict[str, Any]:
         "POINTER": POINTER,
         "byref": byref,
         "cast": cast,
+        "c_bool": c_bool,
         "c_ubyte": c_ubyte,
     }
 
@@ -132,11 +133,12 @@ def enumerate_mvs_devices() -> list[MVSDeviceInfo]:
     return result
 
 
-def _pixel_to_bgr(raw: bytes, info: Any, cv2_module=cv2) -> np.ndarray:
-    """把常见 MVS 8-bit 像素格式转换为 OpenCV BGR。"""
+def _pixel_to_bgr(raw: Any, info: Any, cv2_module=cv2, frame_len: int | None = None) -> np.ndarray:
+    """把常见 MVS 8-bit 像素格式转换为 OpenCV BGR（支持复用 ctypes 缓冲零拷贝读取）。"""
     width, height = int(info.nWidth), int(info.nHeight)
     pixel_type = int(info.enPixelType)
-    array = np.frombuffer(raw, dtype=np.uint8)
+    count = int(frame_len) if frame_len is not None else -1
+    array = np.frombuffer(raw, dtype=np.uint8, count=count)
 
     if pixel_type == 0x01080001:  # Mono8
         return cv2_module.cvtColor(array[: width * height].reshape(height, width), cv2_module.COLOR_GRAY2BGR)
@@ -168,6 +170,7 @@ class HikRobotCamera:
         self._device: MVSDeviceInfo | None = None
         self._camera: Any = None
         self._payload_size = 0
+        self._frame_buffer: Any = None
         self._grabbing = False
 
     @property
@@ -326,8 +329,77 @@ class HikRobotCamera:
         """设置相机枚举型 GenICam 节点（如 PixelFormat、BalanceWhiteAuto、TriggerSource）。"""
         self._set_enum(key, value)
 
+    def get_bool(self, key: str) -> bool:
+        """读取相机布尔型 GenICam 节点（如 AcquisitionFrameRateEnable、GammaEnable）。"""
+        camera = self._require_open()
+        val = self._api["c_bool"](False)
+        ret = camera.MV_CC_GetBoolValue(key, self._api["byref"](val))
+        if ret != 0:
+            raise RuntimeError(f"读取 {key} 失败: 0x{int(ret):x}")
+        return bool(val.value)
+
+    def set_bool(self, key: str, value: bool) -> None:
+        """设置相机布尔型 GenICam 节点。"""
+        ret = self._require_open().MV_CC_SetBoolValue(key, bool(value))
+        if ret != 0:
+            raise RuntimeError(f"设置 {key}={value} 失败: 0x{int(ret):x}")
+
+    def apply_imaging_params(self, params: dict[str, Any]) -> tuple[list[str], list[str]]:
+        """批量应用实时成像参数（曝光、增益、白平衡、帧率、Gamma）。
+
+        对部分型号不支持的节点优雅降级并记录告警，绝不中断取流。
+        返回 ``(applied_keys, warnings)``。
+        """
+        applied: list[str] = []
+        warnings: list[str] = []
+
+        def _try_call(label: str, fn) -> None:
+            try:
+                fn()
+                applied.append(label)
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"{label}: {exc}")
+
+        exp_mode = params.get("exposure_auto")
+        if isinstance(exp_mode, bool):
+            exp_mode = "Continuous" if exp_mode else "Off"
+        if exp_mode in {"Off", "Once", "Continuous"}:
+            _try_call("ExposureAuto", lambda: self.set_enum("ExposureAuto", str(exp_mode)))
+        if exp_mode in (None, "Off") and params.get("exposure_us") is not None:
+            val = float(params["exposure_us"])
+            _try_call("ExposureTime", lambda: self.set_float("ExposureTime", val))
+
+        gain_mode = params.get("gain_auto")
+        if isinstance(gain_mode, bool):
+            gain_mode = "Continuous" if gain_mode else "Off"
+        if gain_mode in {"Off", "Once", "Continuous"}:
+            _try_call("GainAuto", lambda: self.set_enum("GainAuto", str(gain_mode)))
+        if gain_mode in (None, "Off") and params.get("gain") is not None:
+            val = float(params["gain"])
+            _try_call("Gain", lambda: self.set_float("Gain", val))
+
+        wb_mode = params.get("balance_white_auto")
+        if wb_mode in {"Off", "Once", "Continuous"}:
+            _try_call("BalanceWhiteAuto", lambda: self.set_enum("BalanceWhiteAuto", str(wb_mode)))
+
+        if "frame_rate_enable" in params and params["frame_rate_enable"] is not None:
+            en = bool(params["frame_rate_enable"])
+            _try_call("AcquisitionFrameRateEnable", lambda: self.set_bool("AcquisitionFrameRateEnable", en))
+            if en and params.get("frame_rate") is not None:
+                fps = float(params["frame_rate"])
+                _try_call("AcquisitionFrameRate", lambda: self.set_float("AcquisitionFrameRate", fps))
+
+        if "gamma_enable" in params and params["gamma_enable"] is not None:
+            en = bool(params["gamma_enable"])
+            _try_call("GammaEnable", lambda: self.set_bool("GammaEnable", en))
+            if en and params.get("gamma") is not None:
+                g = float(params["gamma"])
+                _try_call("Gamma", lambda: self.set_float("Gamma", g))
+
+        return applied, warnings
+
     def get_camera_summary(self) -> dict[str, Any]:
-        """读取当前已打开相机的关键成像参数摘要，便于二开调试与标定核验。"""
+        """读取当前已打开相机的关键成像参数摘要，便于实时调参与标定核验。"""
         summary: dict[str, Any] = {
             "device_id": self.device_id,
             "serial_number": self.serial_number,
@@ -338,9 +410,14 @@ class HikRobotCamera:
                 summary[key.lower()] = self.get_int(key)
             except Exception:
                 pass
-        for key in ("ExposureTime", "Gain", "AcquisitionFrameRate"):
+        for key in ("ExposureTime", "Gain", "AcquisitionFrameRate", "Gamma"):
             try:
                 summary[key.lower()] = self.get_float(key)
+            except Exception:
+                pass
+        for key in ("AcquisitionFrameRateEnable", "GammaEnable"):
+            try:
+                summary[key.lower()] = self.get_bool(key)
             except Exception:
                 pass
         return summary
@@ -352,8 +429,11 @@ class HikRobotCamera:
         if ret != 0:
             raise RuntimeError(f"获取 PayloadSize 失败: 0x{int(ret):x}")
         self._payload_size = int(info.nCurValue)
+        # 预分配并复用取流缓冲，避免高帧率长期运行时每帧重复分配十几 MB 内存
+        self._frame_buffer = (self._api["c_ubyte"] * self._payload_size)()
         ret = camera.MV_CC_StartGrabbing()
         if ret != 0:
+            self._frame_buffer = None
             raise RuntimeError(f"开始采集失败: 0x{int(ret):x}")
         self._grabbing = True
 
@@ -367,13 +447,14 @@ class HikRobotCamera:
             raise RuntimeError(f"相机尚未开始采集：{self.device_id}")
         api = self._api
         info = api["MV_FRAME_OUT_INFO_EX"]()
-        buffer = (api["c_ubyte"] * self._payload_size)()
+        if self._frame_buffer is None or len(self._frame_buffer) < self._payload_size:
+            self._frame_buffer = (api["c_ubyte"] * self._payload_size)()
         ret = self._require_open().MV_CC_GetOneFrameTimeout(
-            api["byref"](buffer), self._payload_size, info, int(timeout_ms)
+            api["byref"](self._frame_buffer), self._payload_size, info, int(timeout_ms)
         )
         if ret != 0 or int(info.nFrameLen) <= 0:
             return None
-        image = _pixel_to_bgr(bytes(buffer[: int(info.nFrameLen)]), info)
+        image = _pixel_to_bgr(self._frame_buffer, info, frame_len=int(info.nFrameLen))
         device_ts = (int(info.nDevTimeStampHigh) << 32) | int(info.nDevTimeStampLow)
         return MVSFrame(
             image_bgr=image,
@@ -387,6 +468,8 @@ class HikRobotCamera:
         was_grabbing = self._grabbing
         self._camera = None
         self._grabbing = False
+        self._frame_buffer = None
+        self._payload_size = 0
         if camera is None:
             return
         try:

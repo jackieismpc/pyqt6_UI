@@ -6,12 +6,31 @@
 
 from __future__ import annotations
 
+import gc
 import threading
 import time
 from typing import Optional
 
 import cv2
+import numpy as np
 from PyQt6.QtCore import QThread, pyqtSignal
+
+_MAX_PREVIEW_SIDE = 640
+_GC_EVERY_N_SHOTS = 20
+
+
+def _downscale_for_preview(image_bgr: np.ndarray, max_side: int = _MAX_PREVIEW_SIDE) -> np.ndarray:
+    """在工作线程内先将高分辨率相机帧缩放到预览尺寸，避免向 Qt 信号队列传递十几 MB 大数组。"""
+    h, w = image_bgr.shape[:2]
+    longest = max(h, w)
+    if longest <= max_side:
+        return image_bgr.copy()
+    scale = float(max_side) / float(longest)
+    return cv2.resize(
+        image_bgr,
+        (max(1, round(w * scale)), max(1, round(h * scale))),
+        interpolation=cv2.INTER_AREA,
+    )
 
 from .backend_interface import BackendInterface
 from .hikrobot_camera import HikRobotCamera, MVSFrame
@@ -130,10 +149,11 @@ class _OpenCVReader:
 class RealtimeWorker(QThread):
     """单相机或双相机实时采集线程。"""
 
-    previewFrame = pyqtSignal(object, float)  # 单相机 ndarray，双相机 dict
+    previewFrame = pyqtSignal(object, float)  # 单相机 ndarray，双相机 dict（已缩放至 <=640px）
     shotProcessed = pyqtSignal(object, int)  # 结果，照片/双视图组计数
     cameraOpened = pyqtSignal(bool)
     processingStarted = pyqtSignal()
+    paramUpdated = pyqtSignal(str)
     error = pyqtSignal(str)
     stopped = pyqtSignal()
 
@@ -163,9 +183,29 @@ class RealtimeWorker(QThread):
         self._latest_frames: list[MVSFrame | None] = [None] * len(self._camera_ids)
         self._readers: list[object] = []
         self._pending_param_updates: list[tuple[int, dict]] = []
+        self._camera_summaries: list[dict] = []
+        self._shots_since_gc = 0
+
+    def get_camera_summaries(self) -> list[dict]:
+        """线程安全地返回当前已打开相机的实时参数摘要列表。"""
+        with self._state_lock:
+            return [dict(item) for item in self._camera_summaries]
+
+    def _refresh_camera_summaries(self) -> None:
+        summaries: list[dict] = []
+        for idx, reader in enumerate(self._readers):
+            if isinstance(reader, HikRobotCamera):
+                try:
+                    summaries.append(reader.get_camera_summary())
+                    continue
+                except Exception:
+                    pass
+            summaries.append({"device_id": self._camera_ids[idx] if idx < len(self._camera_ids) else str(idx)})
+        with self._state_lock:
+            self._camera_summaries = summaries
 
     def request_param_update(self, target_index: int, params: dict) -> None:
-        """线程安全地排队在线相机参数更新（曝光/增益），由工作线程应用。"""
+        """线程安全地排队在线相机参数更新（曝光/增益/白平衡/帧率/Gamma），由工作线程应用。"""
         with self._state_lock:
             self._pending_param_updates.append((int(target_index), dict(params)))
 
@@ -175,6 +215,8 @@ class RealtimeWorker(QThread):
                 return
             updates = list(self._pending_param_updates)
             self._pending_param_updates.clear()
+        applied_total: list[str] = []
+        warn_total: list[str] = []
         for target_index, params in updates:
             indices = range(len(self._readers)) if target_index < 0 else [target_index]
             for idx in indices:
@@ -183,17 +225,17 @@ class RealtimeWorker(QThread):
                 reader = self._readers[idx]
                 if not isinstance(reader, HikRobotCamera):
                     continue
-                try:
-                    if params.get("auto_exposure"):
-                        reader.set_enum("ExposureAuto", "Continuous")
-                    elif params.get("exposure_us") is not None:
-                        reader.configure_fixed_imaging(exposure_us=float(params["exposure_us"]))
-                    if params.get("auto_gain"):
-                        reader.set_enum("GainAuto", "Continuous")
-                    elif params.get("gain") is not None:
-                        reader.configure_fixed_imaging(gain=float(params["gain"]))
-                except Exception as exc:  # noqa: BLE001
-                    self.error.emit(f"相机参数更新失败：{exc}")
+                applied, warnings = reader.apply_imaging_params(params)
+                applied_total.extend(applied)
+                warn_total.extend(warnings)
+        self._refresh_camera_summaries()
+        if applied_total:
+            msg = f"已生效参数：{', '.join(dict.fromkeys(applied_total))}"
+            if warn_total:
+                msg += f"（部分节点不支持已忽略：{len(warn_total)} 项）"
+            self.paramUpdated.emit(msg)
+        elif warn_total:
+            self.error.emit("相机参数更新失败：" + "；".join(warn_total[:2]))
 
     def _is_running(self) -> bool:
         with self._state_lock:
@@ -228,12 +270,12 @@ class RealtimeWorker(QThread):
             return
         now = time.monotonic()
         if len(frames) == 1:
-            self.previewFrame.emit(frames[0].image_bgr, now)
+            self.previewFrame.emit(_downscale_for_preview(frames[0].image_bgr), now)
             return
         self.previewFrame.emit(
             {
-                "left": frames[0].image_bgr,
-                "right": frames[1].image_bgr,
+                "left": _downscale_for_preview(frames[0].image_bgr),
+                "right": _downscale_for_preview(frames[1].image_bgr),
                 "left_frame_number": frames[0].frame_number,
                 "right_frame_number": frames[1].frame_number,
             },
@@ -267,6 +309,10 @@ class RealtimeWorker(QThread):
                     right_camera_id=self._camera_ids[1],
                 )
             self.shotProcessed.emit(result, self._backend.realtime_count())
+            self._shots_since_gc += 1
+            if self._shots_since_gc >= _GC_EVERY_N_SHOTS:
+                self._shots_since_gc = 0
+                gc.collect()
         except Exception as exc:  # noqa: BLE001
             self.error.emit(f"图像处理失败：{exc}")
 
@@ -282,6 +328,7 @@ class RealtimeWorker(QThread):
             for camera_id in self._camera_ids:
                 # 逐台加入列表，第二台打开失败时 finally 仍能释放第一台句柄。
                 self._readers.append(self._open_reader(camera_id))
+            self._refresh_camera_summaries()
             self.cameraOpened.emit(True)
 
             last_preview = 0.0
