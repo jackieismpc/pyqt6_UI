@@ -1046,9 +1046,8 @@ def run_stereo_batch(
             details = "；".join(f"{item['pair_name']}: {item['error']}" for item in failed_pairs)
             raise RuntimeError(f"所有双目图像对均处理失败。{details}")
         summary = finalize_stage1(cfg, layout, frame_outputs)
-    finally:
-        if segmenter is not None:
-            segmenter.close()
+    except Exception:
+        raise
 
     stereo_metric = consolidate_stereo_pairs(pair_results)
     if stereo_metric:

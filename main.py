@@ -42,33 +42,44 @@ def _run_web(argv: list[str]) -> int:
 
 
 def _run_gui(argv: list[str]) -> int:
-    """启动 PyQt6 桌面 GUI。"""
+    """启动 PyQt6 桌面 GUI（带全局滚动日志、防闪退钩子与延迟导入主窗口）。"""
     from PyQt6.QtWidgets import QApplication, QMessageBox
 
     from app.backend_interface import BackendInterface
-    from app.main_window import MainWindow
+    from app.logging_setup import install_exception_hooks, setup_logging
     from app.startup_dialog import StartupDialog
     from app.theme import apply_theme
 
+    log_path = setup_logging()
     app = QApplication(argv)
     apply_theme(app)
+
+    def _show_gui_error(title: str, detail: str) -> None:
+        QMessageBox.warning(None, title, detail)
+
+    install_exception_hooks(on_gui_error=_show_gui_error, log_path=log_path)
 
     # 由后端加载相机参数；前端只接收轻量摘要和用户选择。
     parameter_service = BackendInterface()
     try:
         parameter_summary = parameter_service.camera_parameter_summary()
     except Exception as exc:  # noqa: BLE001
-        QMessageBox.critical(
+        QMessageBox.warning(
             None,
-            "相机参数加载失败",
-            "后端默认参数也无法读取，程序无法安全启动。\n\n"
-            f"{type(exc).__name__}: {exc}",
+            "相机参数加载提示",
+            "未能读取本地或默认相机参数，将继续以纯像素域模式启动。\n"
+            "你仍可在「相机配置」或标定后随时导入参数。\n\n"
+            f"详情：{type(exc).__name__}: {exc}",
         )
-        return 2
+        parameter_summary = {"extrinsics": []}
+
     dlg = StartupDialog(parameter_summary=parameter_summary)
     if dlg.exec() != StartupDialog.DialogCode.Accepted:
         return 0
     camera_config = dlg.get_config()
+
+    # 延迟到确认启动后再导入 MainWindow，进一步缩短启动框弹出耗时。
+    from app.main_window import MainWindow
 
     window = MainWindow(camera_config=camera_config)
     window.show()

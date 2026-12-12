@@ -33,8 +33,31 @@ def _downscale_for_preview(image_bgr: np.ndarray, max_side: int = _MAX_PREVIEW_S
     )
 
 from .backend_interface import BackendInterface
+from .camera_scanner import scan_cameras
 from .hikrobot_camera import HikRobotCamera, MVSFrame
 from .models import Stage1Result
+
+
+class CameraScanWorker(QThread):
+    """后台异步扫描可用摄像头（避免主线程探测 OpenCV/MVS 设备导致界面卡顿）。"""
+
+    camerasReady = pyqtSignal(list)
+    failed = pyqtSignal(str)
+
+    def __init__(self, max_opencv: int = 4, include_hikrobot: bool = True, parent=None):
+        super().__init__(parent)
+        self._max_opencv = max_opencv
+        self._include_hikrobot = include_hikrobot
+
+    def run(self) -> None:
+        try:
+            devices = scan_cameras(
+                max_opencv=self._max_opencv,
+                include_hikrobot=self._include_hikrobot,
+            )
+            self.camerasReady.emit(devices)
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(str(exc))
 
 
 class RunWorker(QThread):
@@ -285,6 +308,28 @@ class RealtimeWorker(QThread):
     def _read_pair(self, timeout_ms: int) -> list[MVSFrame | None]:
         return [reader.read(timeout_ms) for reader in self._readers]
 
+    def _reconnect_readers(self, max_attempts: int = 2) -> bool:
+        """工业相机偶发断线时尝试有限次自动重连，避免直接退出实时模式。"""
+        for attempt in range(1, max_attempts + 1):
+            if not self._is_running():
+                return False
+            for reader in self._readers:
+                try:
+                    reader.close()
+                except Exception:
+                    pass
+            self._readers.clear()
+            self.msleep(400 * attempt)
+            try:
+                for camera_id in self._camera_ids:
+                    self._readers.append(self._open_reader(camera_id))
+                self._refresh_camera_summaries()
+                self.paramUpdated.emit(f"相机断线重连成功（第 {attempt} 次尝试）")
+                return True
+            except Exception:
+                continue
+        return False
+
     def _trigger_pair(self) -> None:
         # 先对所有句柄发送命令，再读取图像，避免第一台读取等待阻塞第二台触发。
         for reader in self._readers:
@@ -333,12 +378,21 @@ class RealtimeWorker(QThread):
 
             last_preview = 0.0
             preview_interval = 1.0 / 15.0
+            consecutive_read_failures = 0
+            max_continuous_failures = 30
             while self._is_running():
                 self._apply_pending_param_updates()
                 if self._trigger_mode == "software":
                     if self._pop_capture_request():
-                        self._trigger_pair()
-                        frames = self._read_pair(2000)
+                        try:
+                            self._trigger_pair()
+                            frames = self._read_pair(2000)
+                        except Exception as exc:  # noqa: BLE001
+                            self.error.emit(f"软件触发读取异常，尝试重连相机：{exc}")
+                            if not self._reconnect_readers():
+                                self.error.emit("相机重连失败，请检查线缆或供电后重试。")
+                                break
+                            continue
                         self._latest_frames = frames
                         self._emit_preview(frames)
                         self._process_capture(frames)
@@ -347,13 +401,30 @@ class RealtimeWorker(QThread):
 
                 # 连续模式或硬件触发模式：持续取流。硬件触发时，SDK 只会在外部
                 # 脉冲到达后返回一帧；软件线程不会发送 TriggerSoftware。
-                frames = self._read_pair(100)
+                try:
+                    frames = self._read_pair(100)
+                except Exception as exc:  # noqa: BLE001
+                    self.error.emit(f"相机取流异常，正在尝试自动重连：{exc}")
+                    if not self._reconnect_readers():
+                        self.error.emit("相机连接已断开且重连失败，已安全退出实时模式。")
+                        break
+                    consecutive_read_failures = 0
+                    continue
+
                 if all(frame is not None for frame in frames):
+                    consecutive_read_failures = 0
                     self._latest_frames = frames
                     now = time.monotonic()
                     if now - last_preview >= preview_interval:
                         last_preview = now
                         self._emit_preview(frames)
+                elif self._trigger_mode == "continuous":
+                    consecutive_read_failures += 1
+                    if consecutive_read_failures >= max_continuous_failures:
+                        consecutive_read_failures = 0
+                        if not self._reconnect_readers():
+                            self.error.emit("连续取流超时且重连失败，请检查相机连接后重试。")
+                            break
 
                 if self._pop_capture_request():
                     if all(frame is not None for frame in self._latest_frames):

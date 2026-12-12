@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import math
 import os
+from pathlib import Path
 import tempfile
 import tracemalloc
 import unittest
@@ -253,6 +254,51 @@ class StressAndMemoryTests(unittest.TestCase):
             "ULTRALYTICS_OFFLINE",
         ):
             self.assertTrue(bool(os.environ.get(key)), f"离线环境变量未设置: {key}")
+
+    def test_rotating_log_and_crash_hook_prevent_silent_exit(self) -> None:
+        from app.logging_setup import install_exception_hooks, setup_logging
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_file = setup_logging(Path(tmp) / "test.log")
+            self.assertTrue(log_file.parent.is_dir())
+            captured: list[tuple[str, str]] = []
+            install_exception_hooks(
+                on_gui_error=lambda title, detail: captured.append((title, detail)),
+                log_path=log_file,
+            )
+            import sys
+            try:
+                raise ValueError("simulated_user_error")
+            except ValueError as exc:
+                sys.excepthook(type(exc), exc, exc.__traceback__)
+            self.assertEqual(len(captured), 1)
+            self.assertIn("simulated_user_error", captured[0][1])
+
+    def test_disk_space_guard_raises_friendly_error_when_below_limit(self) -> None:
+        from pathlib import Path
+        from app.backend_core import BackendCore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 正常剩余空间校验应返回正值 MB
+            free_mb = BackendCore.check_disk_space(Path(tmp), min_free_mb=1.0)
+            self.assertGreater(free_mb, 1.0)
+            # 当要求极端大空间时应抛出清晰中文提示
+            with self.assertRaises(RuntimeError) as ctx:
+                BackendCore.check_disk_space(Path(tmp), min_free_mb=1e12)
+            self.assertIn("磁盘剩余空间不足", str(ctx.exception))
+
+    def test_segmenter_cache_reuses_instance_and_clears_cleanly(self) -> None:
+        from backend.crystalvol.segmentation import clear_segmenter_cache, get_cached_segmenter
+
+        clear_segmenter_cache()
+        cfg = SegmentationConfig(enable=True, device="cpu")
+        seg1 = get_cached_segmenter(cfg)
+        seg2 = get_cached_segmenter(cfg)
+        self.assertIs(seg1, seg2)
+        clear_segmenter_cache()
+        seg3 = get_cached_segmenter(cfg)
+        self.assertIsNot(seg1, seg3)
+        clear_segmenter_cache()
 
 
 if __name__ == "__main__":

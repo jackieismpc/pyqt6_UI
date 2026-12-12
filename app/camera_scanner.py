@@ -119,14 +119,16 @@ def _scan_hikrobot_cameras() -> list[CameraDevice]:
 
 
 def scan_cameras(
-    max_opencv: int = 8,
+    max_opencv: int = 4,
     include_hikrobot: bool = True,
 ) -> list[CameraDevice]:
     """扫描所有可用摄像头，返回统一列表。
 
-    OpenCV 设备排在前，SDK 设备排在后。
+    海康 MVS 工业相机排在前（工业现场主用，枚举极快），OpenCV 免驱设备排在后；
+    默认探测前 4 个 OpenCV 索引以显著缩短扫描耗时。
     """
-    devices = _scan_opencv_cameras(max_index=max_opencv)
+    devices: list[CameraDevice] = []
     if include_hikrobot:
         devices.extend(_scan_hikrobot_cameras())
+    devices.extend(_scan_opencv_cameras(max_index=max_opencv))
     return devices

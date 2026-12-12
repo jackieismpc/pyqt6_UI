@@ -132,14 +132,41 @@ class BackendCore:
             )
         return apply_growth_constraints(metric, previous_length_cm)
 
+    @staticmethod
+    def check_disk_space(
+        target_dir: Path,
+        *,
+        min_free_mb: float = 100.0,
+        warn_free_mb: float = 512.0,
+    ) -> float:
+        """检查目标目录所在磁盘剩余空间（MB）。低于下限时抛友好错误，避免写入中途崩溃。"""
+        probe = target_dir
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        try:
+            free_mb = shutil.disk_usage(probe).free / (1024.0 * 1024.0)
+        except OSError:
+            return float("inf")
+        if free_mb < float(min_free_mb):
+            raise RuntimeError(
+                f"磁盘剩余空间不足（当前仅剩 {free_mb:.0f} MB，至少需要 {min_free_mb:.0f} MB）。\n"
+                "请清理磁盘或取消勾选「保存结果」后再试。"
+            )
+        if free_mb < float(warn_free_mb):
+            logger.warning("磁盘剩余空间偏低：%.0f MB（目录 %s）", free_mb, probe)
+        return free_mb
+
     def _make_output_dir(self, save: bool, prefix: str) -> str:
         if save:
+            self.check_disk_space(self.RESULTS_DIR)
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
             output = self.RESULTS_DIR / stamp
             if output.exists():
                 output = self.RESULTS_DIR / f"{stamp}-{datetime.now().strftime('%f')[:3]}"
             output.mkdir(parents=True, exist_ok=True)
             return str(output)
+        temp_root = Path(tempfile.gettempdir())
+        self.check_disk_space(temp_root)
         path = Path(tempfile.mkdtemp(prefix=prefix))
         self._temporary_output_dirs.add(path)
         return str(path)
@@ -597,6 +624,8 @@ class BackendCore:
         try:
             _ensure_backend_importable()
             from crystalvol.edges import clear_deep_detector_cache  # noqa: WPS433
+            from crystalvol.segmentation import clear_segmenter_cache  # noqa: WPS433
             clear_deep_detector_cache()
+            clear_segmenter_cache()
         except Exception:
-            logger.debug("深度边缘缓存清理失败", exc_info=True)
+            logger.debug("模型缓存清理失败", exc_info=True)

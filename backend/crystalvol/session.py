@@ -282,13 +282,11 @@ class Stage1Session:
         self.layout.prepare(clean=clean)
 
     def close(self) -> None:
-        """结束会话并释放分割模型和历史元数据。"""
+        """结束会话并释放历史元数据（共享分割器缓存由应用退出时统一释放）。"""
         self.frame_outputs.clear()
         self.stereo_pair_results.clear()
         self._stereo_geometry = None
         self.previous_roi = None
         self.previous_rois.clear()
         self._pair_count = 0
-        if self.segmenter is not None:
-            self.segmenter.close()
-            self.segmenter = None
+        self.segmenter = None

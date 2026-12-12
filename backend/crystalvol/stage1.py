@@ -31,7 +31,7 @@ from .localize import RoiResult, _normalised_target_box, _normalised_target_poin
 from .logging_utils import log, section, warn
 from .metric import convert_pixel_to_metric
 from .preprocess import run_preprocess
-from .segmentation import CrystalSegmenter
+from .segmentation import CrystalSegmenter, get_cached_segmenter
 from .silhouette import extract_silhouette
 from .visualize import render_contour_image, render_geometry_preview, render_overlay, write_obj
 from .wireframe import WireframeResult, fit_wireframe
@@ -643,21 +643,13 @@ def run_stage1(
             if progress_callback is not None:
                 progress_callback(processed_count)
     except Exception:
-        if segmenter is not None:
-            segmenter.close()
         raise
 
     if not frame_outputs:
         details = "；".join(f"{item['name']}: {item['error']}" for item in failed_frames)
-        if segmenter is not None:
-            segmenter.close()
         raise RuntimeError(f"所有输入帧均处理失败。{details}")
 
-    try:
-        summary = finalize_stage1(cfg, layout, frame_outputs)
-    finally:
-        if segmenter is not None:
-            segmenter.close()
+    summary = finalize_stage1(cfg, layout, frame_outputs)
     summary["failed_frames"] = failed_frames
     layout.result_json().write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -683,14 +675,15 @@ def _release_frame_buffers(out: FrameOutput) -> None:
 
 
 def build_segmenter(cfg: Stage1Config) -> Optional[CrystalSegmenter]:
-    """按配置构造 SAM2 分割前端；初始化失败时返回 None（退化为纯边缘剪影）。
+    """按配置获取缓存的 SAM2 分割前端；初始化失败时返回 None（退化为纯边缘剪影）。
 
-    单独抽出以便增量会话（session.py）复用同一个常驻分割器，避免每张照片重新加载模型。
+    批处理与增量会话共享进程级缓存（最多 2 组配置），显著缩短连续运行与二次启动耗时，
+    应用退出时通过 ``clear_segmenter_cache()`` 统一释放。
     """
     if not cfg.segmentation.enable:
         return None
     try:
-        return CrystalSegmenter(cfg.segmentation)
+        return get_cached_segmenter(cfg.segmentation)
     except Exception as exc:  # noqa: BLE001
         warn(f"SAM2 分割前端初始化失败，转为纯边缘剪影：{exc}")
         return None

@@ -13,7 +13,9 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import os
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
@@ -345,3 +347,42 @@ class _NullCtx:
 
     def __exit__(self, *args):
         return False
+
+
+_SEGMENTER_CACHE: "OrderedDict[str, CrystalSegmenter]" = OrderedDict()
+_SEGMENTER_LOCK = threading.Lock()
+_MAX_SEGMENTER_CACHE = 2
+
+
+def _segmenter_cache_key(cfg: SegmentationConfig) -> str:
+    return "|".join([
+        str(cfg.sam2_checkpoint_path),
+        str(cfg.sam2_config_path),
+        str(cfg.world_model_path),
+        str(bool(cfg.use_yolo)),
+        str(cfg.device),
+    ])
+
+
+def get_cached_segmenter(cfg: SegmentationConfig) -> CrystalSegmenter:
+    """获取或创建缓存的 CrystalSegmenter，避免连续批处理/实时会话重复从磁盘加载 SAM2 权重。"""
+    key = _segmenter_cache_key(cfg)
+    with _SEGMENTER_LOCK:
+        seg = _SEGMENTER_CACHE.get(key)
+        if seg is not None:
+            _SEGMENTER_CACHE.move_to_end(key)
+            return seg
+        if len(_SEGMENTER_CACHE) >= _MAX_SEGMENTER_CACHE:
+            _, oldest = _SEGMENTER_CACHE.popitem(last=False)
+            oldest.close()
+        seg = CrystalSegmenter(cfg)
+        _SEGMENTER_CACHE[key] = seg
+        return seg
+
+
+def clear_segmenter_cache() -> None:
+    """释放全部缓存的分割器（应用退出时调用）。"""
+    with _SEGMENTER_LOCK:
+        while _SEGMENTER_CACHE:
+            _, seg = _SEGMENTER_CACHE.popitem(last=False)
+            seg.close()

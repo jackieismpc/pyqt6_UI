@@ -40,7 +40,7 @@ from .sdk_settings_dialog import SdkSettingsDialog, format_sdk_status_text
 from .startup_dialog import StartupDialog
 from .stereo_input_dialog import StereoInputDialog
 from .widgets import StyledComboBox, apply_card_shadow
-from .workers import RealtimeWorker, RunWorker
+from .workers import CameraScanWorker, RealtimeWorker, RunWorker
 
 # 文件对话框的视频扩展名过滤
 _VIDEO_FILTER = "视频文件 (*.mp4 *.mov *.avi *.mkv *.m4v);;所有文件 (*)"
@@ -61,6 +61,7 @@ class MainWindow(QMainWindow):
 
         self._run_worker = None      # 一次性推理线程（防 GC）
         self._rt_worker = None       # 实时线程（防 GC）
+        self._scan_worker = None     # 异步摄像头扫描线程（防 GC）
         self._realtime = False       # 是否处于实时模式（实时时左面板为摄像头实时预览）
         self._selected_camera_id: str = "0"  # 当前选中的摄像头
         self._active_camera_ids: list[str] = ["0"]
@@ -353,8 +354,8 @@ class MainWindow(QMainWindow):
         dlg = SdkSettingsDialog(parent=self)
         if dlg.exec() == SdkSettingsDialog.DialogCode.Accepted:
             self._cameras_scanned = False
-            self._ensure_cameras_scanned()
             self.control_bar.set_status(f"MVS SDK：{format_sdk_status_text(dlg.sdk_status)}")
+            self._start_camera_scan_async(launch_realtime_after=False)
 
     def _on_camera_changed(self, device_id: str):
         """用户切换了摄像头选择。"""
@@ -391,6 +392,8 @@ class MainWindow(QMainWindow):
 
     def _on_preselection_requested(self):
         """读取视频首帧/图片首张并弹出人工框选窗口。"""
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            self._scan_worker.wait(2000)
         if self._run_worker is not None and self._run_worker.isRunning():
             return
         input_type = self.control_bar.current_input_type()
@@ -443,6 +446,8 @@ class MainWindow(QMainWindow):
 
     def on_run(self, input_type: str):
         """响应运行请求：按输入类型选择输入并启动后台推理。"""
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            self._scan_worker.wait(2000)
         if self._run_worker is not None and self._run_worker.isRunning():
             return  # 已有任务在跑
 
@@ -523,6 +528,8 @@ class MainWindow(QMainWindow):
             self.control_bar.set_status(f"推理中… 已处理 {done} {unit}")
 
     def _on_cancel_run_requested(self):
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            self._scan_worker.wait(2000)
         if self._run_worker is not None and self._run_worker.isRunning():
             self.control_bar.set_status("正在取消当前任务…")
             self._run_worker.cancel()
@@ -562,27 +569,113 @@ class MainWindow(QMainWindow):
     # ==================================================================
     # 实时：摄像头多视角增量估计
     # ==================================================================
+    def _start_camera_scan_async(self, *, launch_realtime_after: bool = False):
+        """在后台线程异步扫描摄像头，绝不阻塞主界面事件循环。"""
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            return
+        self.control_bar.set_run_enabled(False)
+        self.control_bar.set_status("正在扫描可用摄像头（海康 MVS / 免驱相机）…")
+        self._scan_worker = CameraScanWorker(max_opencv=4, include_hikrobot=True, parent=self)
+        self._scan_worker.camerasReady.connect(
+            lambda cams: self._on_camera_scan_done(cams, launch_realtime_after=launch_realtime_after)
+        )
+        self._scan_worker.failed.connect(self._on_camera_scan_failed)
+        self._scan_worker.finished.connect(self._scan_worker.deleteLater)
+        self._scan_worker.finished.connect(self._on_scan_worker_finished)
+        self._scan_worker.start()
+
+    def _on_camera_scan_done(self, cameras: list[CameraDevice], *, launch_realtime_after: bool):
+        self._cameras_scanned = True
+        self._available_cameras = list(cameras)
+        self.control_bar.set_cameras(self._available_cameras)
+        self.control_bar.set_run_enabled(True)
+        if cameras:
+            self.control_bar.set_status(f"扫描完成 · 检测到 {len(cameras)} 台摄像头")
+        else:
+            self.control_bar.set_status("未检测到摄像头设备")
+        if launch_realtime_after:
+            self._launch_realtime_with_scanned_cameras()
+
+    def _on_camera_scan_failed(self, message: str):
+        self._cameras_scanned = True
+        self._available_cameras = []
+        self.control_bar.set_cameras([])
+        self.control_bar.set_run_enabled(True)
+        self.control_bar.set_status(f"摄像头扫描失败：{message}")
+        self._show_no_camera_fallback_dialog(extra_detail=message)
+
+    def _on_scan_worker_finished(self):
+        if self._scan_worker is not None and not self._scan_worker.isRunning():
+            self._scan_worker = None
+
+    def _show_no_camera_fallback_dialog(self, extra_detail: str = ""):
+        """未检测到摄像头时的友好引导框：提供「重新扫描」「SDK 设置」「切回图片模式」出口。"""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("未检测到可用摄像头")
+        text = (
+            "当前未检测到已连接的工业相机（海康 MVS）或免驱 USB 摄像头。\n"
+            "请确认相机已通电连线，且未被 MVS Viewer 等其他程序占用。"
+        )
+        if extra_detail:
+            text += f"\n\n扫描详情：{extra_detail}"
+        box.setText(text)
+        btn_rescan = box.addButton("重新扫描", QMessageBox.ButtonRole.AcceptRole)
+        btn_sdk = box.addButton("SDK 设置", QMessageBox.ButtonRole.ActionRole)
+        btn_fallback = box.addButton("切回图片模式", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_rescan)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked == btn_rescan:
+            self._cameras_scanned = False
+            self._start_camera_scan_async(launch_realtime_after=True)
+        elif clicked == btn_sdk:
+            self._on_sdk_settings_requested()
+        elif clicked == btn_fallback:
+            self.control_bar.btn_image.setChecked(True)
+            self.control_bar.set_status("已切回图片模式，可直接选择图片目录运行")
+
     def _start_realtime(self):
-        """打开摄像头，进入实时增量拍摄模式。"""
+        """打开摄像头，进入实时增量拍摄模式（无相机或单相机时给出友好回退选项）。"""
         if self._rt_worker is not None and self._rt_worker.isRunning():
             return
+        if not self._cameras_scanned:
+            self._start_camera_scan_async(launch_realtime_after=True)
+            return
+        self._launch_realtime_with_scanned_cameras()
 
-        # 延迟扫描摄像头（仅在真正需要时才枚举设备）
-        self._ensure_cameras_scanned()
-
+    def _launch_realtime_with_scanned_cameras(self):
         # 检查是否有可用摄像头（使用控制栏最新选中的 1 或 2 个 ID）
         camera_ids = self.control_bar.current_camera_ids()
-        cam_id = camera_ids[0]
+        cam_id = camera_ids[0] if camera_ids else ""
         self._selected_camera_id = cam_id
         self._active_camera_ids = camera_ids
         if not cam_id or not self._available_cameras:
-            QMessageBox.warning(
-                self, "实时模式",
-                "未检测到任何摄像头设备。\n"
-                "请连接 USB 摄像头（免驱）或海康工业相机后再试。\n\n"
-                "Windows 用户请检查：设置 → 隐私与安全性 → 摄像头 → 允许应用访问。",
-            )
+            self._show_no_camera_fallback_dialog()
             return
+
+        # 双目模式下若只检测到 1 台相机，友好提示并给出三个明确选项，不直接报错也不卡住
+        if self._camera_config.mode == "stereo" and len(camera_ids) < 2:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Information)
+            box.setWindowTitle("双目模式仅检测到 1 台相机")
+            box.setText(
+                "当前处于「双目 3D 模式」，但仅检测到 1 台可用相机。\n"
+                "你可以继续以单相机采集，或插好第二台相机后重新扫描。"
+            )
+            btn_single = box.addButton("以单相机继续", QMessageBox.ButtonRole.AcceptRole)
+            btn_rescan = box.addButton("重新扫描", QMessageBox.ButtonRole.ActionRole)
+            btn_back = box.addButton("切回图片模式", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == btn_rescan:
+                self._cameras_scanned = False
+                self._start_camera_scan_async(launch_realtime_after=True)
+                return
+            if clicked != btn_single:
+                if clicked == btn_back:
+                    self.control_bar.btn_image.setChecked(True)
+                return
 
         self._realtime = True
         self.control_bar.set_realtime_active(True)
@@ -719,6 +812,8 @@ class MainWindow(QMainWindow):
         self.panel_raw.stop()
         self.panel_preprocess.stop()
         self.panel_geometry.stop()
+        if self._scan_worker is not None and self._scan_worker.isRunning():
+            self._scan_worker.wait(2000)
         if self._run_worker is not None and self._run_worker.isRunning():
             self._run_worker.cancel()
             if not self._run_worker.wait(5000):
