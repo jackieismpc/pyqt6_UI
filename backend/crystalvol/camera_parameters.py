@@ -27,6 +27,7 @@ import numpy as np
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PARAMETERS_PATH = Path(__file__).resolve().parent / "defaults" / "camera_parameters.json"
 PARAMETERS_ENV = "CRYSTAL_CAMERA_PARAMETERS"
+STEREO_PARAMETERS_ENV = "CRYSTAL_STEREO_PARAMETERS"
 
 LENGTH_UNIT_TO_METER = {
     "mm": 1e-3,
@@ -87,6 +88,13 @@ class ExtrinsicParameters:
 
     @property
     def distance_m(self) -> float:
+        """相机到晶体中心的距离（米）。
+
+        若外参标定时显式提供了 ``--object-center`` 并记录了 ``distance_to_object_center``，
+        优先使用该物理距离；否则回退到 ``||t||``。
+        """
+        if self.distance_to_object_center is not None and self.distance_to_object_center > 0:
+            return float(self.distance_to_object_center) * length_unit_to_meter(self.translation_unit)
         return float(np.linalg.norm(self.translation_m))
 
     @property
@@ -119,6 +127,140 @@ class CameraParameters:
 
 # 与旧的 Stage2 内部命名保持一致，但不再接受旧文件格式。
 CameraCalibration = CameraParameters
+
+
+@dataclass(frozen=True)
+class StereoParameters:
+    """双相机立体标定参数（左/右内参 + 左到右刚体变换 R/T）。"""
+
+    left: CameraParameters
+    right: CameraParameters
+    rotation_left_to_right: np.ndarray
+    translation_left_to_right: np.ndarray
+    translation_unit: str
+    reprojection_error: Optional[float]
+    source_path: str
+    payload: dict[str, Any]
+
+    @property
+    def translation_m(self) -> np.ndarray:
+        return self.translation_left_to_right * length_unit_to_meter(self.translation_unit)
+
+    @property
+    def baseline_m(self) -> float:
+        return float(np.linalg.norm(self.translation_m))
+
+    @property
+    def convergence_angle_deg(self) -> float:
+        """两相机光轴之间的夹角（度）。"""
+        trace = float(np.trace(self.rotation_left_to_right))
+        cos_theta = float(np.clip((trace - 1.0) * 0.5, -1.0, 1.0))
+        return float(math.degrees(math.acos(cos_theta)))
+
+
+def resolve_stereo_parameters_path(
+    explicit_path: str | Path | None = None,
+    project_root: str | Path | None = None,
+) -> Path:
+    """按统一优先级解析双目标定 JSON 路径。"""
+    if explicit_path:
+        path = Path(explicit_path).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"显式指定的双目标定文件不存在: {path}")
+        return path
+
+    env_path = os.environ.get(STEREO_PARAMETERS_ENV)
+    if env_path:
+        path = Path(env_path).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"{STEREO_PARAMETERS_ENV} 指向的双目标定文件不存在: {path}")
+        return path
+
+    root = Path(project_root).expanduser().resolve() if project_root else PROJECT_ROOT
+    project_path = root / "params" / "stereo_camera_parameters.json"
+    if project_path.is_file():
+        return project_path
+    raise FileNotFoundError(
+        "未找到双目标定文件：请先运行 `uv run python -m calibration stereo` 生成 "
+        "params/stereo_camera_parameters.json，或显式指定路径。"
+    )
+
+
+def _camera_from_section(camera: dict[str, Any], source_path: str, payload: dict[str, Any]) -> CameraParameters:
+    width = int(camera["image_width"])
+    height = int(camera["image_height"])
+    if width <= 0 or height <= 0:
+        raise ValueError("标定图像尺寸必须为正数")
+    matrix = _as_matrix(camera["camera_matrix"], "camera.camera_matrix", (3, 3))
+    raw_dist = camera.get("distortion_coeffs", [0, 0, 0, 0, 0])
+    distortion = _as_vector(raw_dist, "camera.distortion_coeffs", len(raw_dist))
+    if matrix[2, 2] == 0 or matrix[0, 0] <= 0 or matrix[1, 1] <= 0:
+        raise ValueError("camera_matrix 的焦距和齐次项必须为正数")
+    return CameraParameters(
+        camera_matrix=matrix,
+        distortion_coeffs=distortion,
+        image_width=width,
+        image_height=height,
+        distortion_model=str(camera.get("distortion_model", "opencv_radtan")),
+        extrinsics=(),
+        reprojection_error=None,
+        source_path=source_path,
+        payload=payload,
+    )
+
+
+def load_stereo_parameters(
+    path: str | Path | None = None,
+    project_root: str | Path | None = None,
+) -> StereoParameters:
+    """加载并校验双目标定 JSON（params/stereo_camera_parameters.json）。"""
+    file_path = resolve_stereo_parameters_path(path, project_root)
+    payload = json.loads(file_path.read_text(encoding="utf-8"))
+    if int(payload.get("schema_version", 0)) != 1:
+        raise ValueError(f"不支持的双目标定 schema_version: {payload.get('schema_version')}")
+
+    stereo = payload.get("stereo")
+    if not isinstance(stereo, dict):
+        raise ValueError(f"参数文件缺少 stereo 字段，不是有效的双目标定文件: {file_path}")
+
+    left = load_camera_parameters(file_path)
+    right_section = payload.get("right_camera")
+    if isinstance(right_section, dict):
+        right = _camera_from_section(right_section, str(file_path), payload)
+    elif stereo.get("right_parameters"):
+        ref = Path(str(stereo["right_parameters"])).expanduser()
+        if not ref.is_absolute():
+            ref = file_path.parent / ref
+        right = load_camera_parameters(ref)
+    else:
+        raise ValueError(f"双目标定文件缺少 right_camera 或 stereo.right_parameters: {file_path}")
+
+    rotation = _as_matrix(
+        stereo.get("rotation_matrix_left_to_right"),
+        "stereo.rotation_matrix_left_to_right",
+        (3, 3),
+    )
+    translation = _as_vector(
+        stereo.get("translation_vector_left_to_right"),
+        "stereo.translation_vector_left_to_right",
+        3,
+    )
+    unit = str(stereo.get("translation_unit", "mm"))
+    length_unit_to_meter(unit)
+    baseline = float(np.linalg.norm(translation)) * length_unit_to_meter(unit)
+    if baseline <= 1e-6:
+        raise ValueError("双目标定基线长度必须大于 0。")
+    rms = stereo.get("reprojection_error_px")
+    return StereoParameters(
+        left=left,
+        right=right,
+        rotation_left_to_right=rotation,
+        translation_left_to_right=translation,
+        translation_unit=unit,
+        reprojection_error=(float(rms) if rms is not None else None),
+        source_path=str(file_path),
+        payload=payload,
+    )
 
 
 def resolve_camera_parameters_path(

@@ -19,6 +19,9 @@ class ResultBar(QWidget):
 
     # 帧切换信号，值为帧索引
     frameChanged = pyqtSignal(int)
+    # 打开结果目录 / 导出 CSV 报告
+    openOutputDirRequested = pyqtSignal()
+    exportCsvRequested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -63,14 +66,22 @@ class ResultBar(QWidget):
 
         row.addStretch(1)
 
-        # ---- 帧选择器 ----
+        # ---- 帧选择器与结果导出 ----
         self.btn_prev = QPushButton("‹ 上一帧")
         self.frame_combo = StyledComboBox()
         self.frame_combo.setMinimumWidth(150)
         self.btn_next = QPushButton("下一帧 ›")
+        self.btn_open_dir = QPushButton("打开目录")
+        self.btn_open_dir.setToolTip("在系统文件管理器中打开本次结果产物目录")
+        self.btn_open_dir.setEnabled(False)
+        self.btn_export_csv = QPushButton("导出 CSV")
+        self.btn_export_csv.setToolTip("导出当前体积与四维尺寸测量记录为 CSV 表格")
+        self.btn_export_csv.setEnabled(False)
         row.addWidget(self.btn_prev)
         row.addWidget(self.frame_combo)
         row.addWidget(self.btn_next)
+        row.addWidget(self.btn_open_dir)
+        row.addWidget(self.btn_export_csv)
 
         # 初始占位
         self.volume_label.setText("--")
@@ -80,6 +91,8 @@ class ResultBar(QWidget):
         self.btn_prev.clicked.connect(self._on_prev_clicked)
         self.btn_next.clicked.connect(self._on_next_clicked)
         self.frame_combo.currentIndexChanged.connect(self._on_combo_changed)
+        self.btn_open_dir.clicked.connect(self.openOutputDirRequested.emit)
+        self.btn_export_csv.clicked.connect(self.exportCsvRequested.emit)
 
     def _make_stat_block(self, caption: str, value_attr: str, sub_attr: str = "") -> QVBoxLayout:
         """构造一个"小标题 + 大数值"的指标块，并把数值 QLabel 存到 self.<value_attr>。
@@ -118,6 +131,8 @@ class ResultBar(QWidget):
         self._updating_combo = True
         self.frame_combo.clear()
         self._updating_combo = False
+        self.btn_open_dir.setEnabled(False)
+        self.btn_export_csv.setEnabled(False)
 
     def set_result(self, res: Stage1Result):
         """根据新的 Stage1Result 填充帧下拉框，默认选中代表帧。"""
@@ -147,24 +162,35 @@ class ResultBar(QWidget):
 
         # ---- 体积不确定性 / 深度来源标注（写在体积下方小字） ----
         geometry = res.aggregate_geometry or {}
-        uncertainty_pct = geometry.get("volume_uncertainty_pct")
-        depth_source = geometry.get("depth_source", "")
+        metric = res.metric if isinstance(res.metric, dict) else None
+        stereo_metrics = metric.get("stereo_metrics") if isinstance(metric, dict) else None
+        if isinstance(stereo_metrics, dict) and stereo_metrics.get("volume_uncertainty_pct") is not None:
+            uncertainty_pct = stereo_metrics.get("volume_uncertainty_pct")
+            depth_source = str(stereo_metrics.get("depth_source", ""))
+        else:
+            uncertainty_pct = geometry.get("volume_uncertainty_pct")
+            depth_source = str(geometry.get("depth_source", ""))
+
+        source_map = {
+            "stereo_two_view_visual_hull": "双目 3D 联合",
+            "stereo_triangulation_with_shape_prior": "双目三角化",
+            "cross_frame_projection_envelope": "旋转包络",
+            "cross_frame_projection_range": "多视角约束",
+            "adaptive_single_view_shape_prior": "单目先验",
+        }
+        source_note = source_map.get(depth_source, "")
         if uncertainty_pct is not None:
-            if depth_source == "cross_frame_projection_range":
-                source_note = "多视角约束"
-            elif depth_source == "adaptive_single_view_shape_prior":
-                source_note = "先验深度"
-            else:
-                source_note = ""
-            note = f"±{uncertainty_pct:g}%"
+            note = f"±{float(uncertainty_pct):g}%"
             if source_note:
                 note += f" · {source_note}"
             self.volume_sub_label.setText(note)
         else:
-            self.volume_sub_label.setText("")
+            self.volume_sub_label.setText(source_note)
+
+        self.btn_open_dir.setEnabled(bool(res.output_dir))
+        self.btn_export_csv.setEnabled(True)
 
         # ---- 体积与尺寸 ----
-        metric = res.metric if isinstance(res.metric, dict) else None
         if metric and metric.get("volume") is not None:
             unit = metric.get("unit", "cm³")
             self.volume_label.setText(f"{metric['volume']:,.1f} {unit}")
@@ -204,6 +230,12 @@ class ResultBar(QWidget):
             method = si.get("method", "?")
             dist = float(si.get("distance_m", 0.0)) * 1000.0
             metric_info = f"\n换算方式：{method} · 距离 {dist:.0f}mm"
+            if method == "stereo_3d":
+                base_mm = float(si.get("baseline_m", 0.0)) * 1000.0
+                epi = float(si.get("epipolar_error_px", 0.0))
+                iou = float(si.get("reprojection_iou", 0.0))
+                angle = float(si.get("convergence_angle_deg", 0.0))
+                metric_info += f"\n双目基线：{base_mm:.1f}mm · 夹角 {angle:.1f}° · 极线误差 {epi:.1f}px · 重投影 IoU {iou:.2f}"
             if si.get("corrected_by"):
                 metric_info += f"（已用尺度锚点校正 ×{si.get('correction_factor',1):.2f}）"
         if isinstance(res.metric, dict):

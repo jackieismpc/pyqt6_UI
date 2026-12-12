@@ -51,11 +51,143 @@ class WireframeResult:
 
 
 def _smooth(values: np.ndarray, window: int = 15) -> np.ndarray:
-    """一维滑动平均，抑制剪影边界锯齿。"""
-    if len(values) < window or window < 3:
-        return values
-    kernel = np.ones(window, dtype=np.float32) / float(window)
-    return np.convolve(values.astype(np.float32), kernel, mode="same")
+    """一维滑动平均，抑制剪影边界锯齿（边界反射填充，避免两端塌陷）。"""
+    n = len(values)
+    if n < 3 or window < 3:
+        return values.astype(np.float32, copy=True)
+    win = min(int(window) | 1, n if n % 2 == 1 else n - 1)
+    if win < 3:
+        return values.astype(np.float32, copy=True)
+    pad = win // 2
+    padded = np.pad(values.astype(np.float32), (pad, pad), mode="edge")
+    kernel = np.ones(win, dtype=np.float32) / float(win)
+    return np.convolve(padded, kernel, mode="valid")
+
+
+def _estimate_roll_angle_deg(mask: np.ndarray, max_abs_deg: float = 30.0) -> float:
+    """用剪影二阶中心矩估计晶体的面内倾角（度，逆时针为正）。
+
+    只在剪影具有明确长短轴比时启用校正，并限制在 ``[-max_abs_deg, max_abs_deg]`` 内，
+    防止近似方形晶体出现 90° 轴翻转。
+    """
+    ys, xs = np.where(mask > 0)
+    if len(xs) < 25:
+        return 0.0
+    cx = float(xs.mean())
+    cy = float(ys.mean())
+    dx = xs.astype(np.float64) - cx
+    dy = ys.astype(np.float64) - cy
+    cov = np.array([
+        [float(np.mean(dx * dx)), float(np.mean(dx * dy))],
+        [float(np.mean(dx * dy)), float(np.mean(dy * dy))],
+    ], dtype=np.float64)
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    minor_val, major_val = float(eigvals[0]), float(eigvals[1])
+    if minor_val <= 1e-6 or major_val / minor_val < 1.35:
+        return 0.0
+    # 主轴向量（指向图像下方 y > 0）
+    vx, vy = float(eigvecs[0, 1]), float(eigvecs[1, 1])
+    if vy < 0:
+        vx, vy = -vx, -vy
+    # 相对竖直轴 (0, 1) 的偏角：atan2(vx, vy)，顺时针偏右为正，需要逆时针回正
+    angle_deg = float(np.degrees(np.arctan2(vx, vy)))
+    if abs(angle_deg) < 1.5 or abs(angle_deg) > float(max_abs_deg):
+        return 0.0
+    return angle_deg
+
+
+def _rotate_image(image: np.ndarray, angle_deg: float, center: Tuple[float, float]) -> Tuple[np.ndarray, np.ndarray]:
+    """绕 center 旋转二值/灰度图，返回 (旋转后图像, 2x3 仿射矩阵)。"""
+    h, w = image.shape[:2]
+    mat = cv2.getRotationMatrix2D(center, float(angle_deg), 1.0)
+    rotated = cv2.warpAffine(
+        image,
+        mat,
+        (w, h),
+        flags=cv2.INTER_NEAREST,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    return rotated, mat
+
+
+def _invert_affine_point(pt: Tuple[float, float], mat: np.ndarray) -> Tuple[float, float]:
+    """将旋转坐标系下的 2D 点逆变换回原 ROI 坐标。"""
+    inv = cv2.invertAffineTransform(mat)
+    x, y = float(pt[0]), float(pt[1])
+    ox = float(inv[0, 0] * x + inv[0, 1] * y + inv[0, 2])
+    oy = float(inv[1, 0] * x + inv[1, 1] * y + inv[1, 2])
+    return (ox, oy)
+
+
+def _fit_piecewise_profile(
+    width_smooth: np.ndarray,
+    apex_y: int,
+    base_y: int,
+    cfg: WireframeConfig,
+) -> Tuple[int, float, float, bool, float]:
+    """两段式分段线性剖面拟合：屋顶线性渐扩段 + 长方体恒宽段。
+
+    相比单一 ``0.85 * max_width`` 硬阈值，对局部反光缺口与剪影毛刺更鲁棒。
+    返回 ``(shoulder_y, body_width_est, top_width_est, roof_present, r2)``。
+    """
+    profile = width_smooth[apex_y:base_y + 1].astype(np.float64)
+    n = len(profile)
+    max_width = float(profile.max())
+    if n < 8 or max_width <= 1.0:
+        return apex_y, max_width, float(profile[0]) if n else 0.0, False, 0.0
+
+    ys = np.arange(n, dtype=np.float64)
+    total_var = float(np.sum((profile - float(np.mean(profile))) ** 2))
+    min_k = max(2, int(round(n * max(float(cfg.pyramid_min_taper_ratio), 0.04))))
+    max_k = min(n - 3, int(round(n * 0.70)))
+    if max_k <= min_k:
+        return apex_y, float(np.median(profile)), float(profile[0]), False, 0.0
+
+    best_sse = float("inf")
+    best_k = min_k
+    best_body_w = max_width
+    best_top_w = float(profile[0])
+
+    # 候选肩线遍历：屋顶 [0, k] 线性增长 w_top -> w_body；柱体 [k, n) 恒定 w_body
+    step = 1 if (max_k - min_k) <= 160 else max(1, (max_k - min_k) // 160)
+    for k in range(min_k, max_k + 1, step):
+        body_seg = profile[k:]
+        body_w = float(np.median(body_seg))
+        if body_w <= 1.0:
+            continue
+        t = ys[:k + 1] / float(k)
+        # 固定终点为 body_w，解析解求最优 w_top：min sum((w_top*(1-t) + body_w*t - y)^2)
+        one_minus_t = 1.0 - t
+        denom = float(np.sum(one_minus_t * one_minus_t))
+        if denom > 1e-9:
+            w_top = float(np.sum(one_minus_t * (profile[:k + 1] - body_w * t)) / denom)
+        else:
+            w_top = float(profile[0])
+        w_top = float(np.clip(w_top, 0.0, body_w))
+
+        pred_roof = w_top * one_minus_t + body_w * t
+        err_roof = profile[:k + 1] - pred_roof
+        err_body = body_seg - body_w
+        # Huber-like 轻度截断以抵抗局部凹陷
+        cap = 0.25 * max_width
+        sse = float(
+            np.sum(np.minimum(err_roof * err_roof, cap * cap))
+            + np.sum(np.minimum(err_body * err_body, cap * cap))
+        )
+        if sse < best_sse:
+            best_sse = sse
+            best_k = k
+            best_body_w = body_w
+            best_top_w = w_top
+
+    r2 = float(np.clip(1.0 - best_sse / max(total_var, 1e-6), 0.0, 1.0))
+    taper_ratio = float(best_k) / max(float(n - 1), 1.0)
+    roof_present = (
+        best_top_w < float(cfg.pyramid_top_width_ratio) * max(best_body_w, 1e-6)
+        and taper_ratio >= float(cfg.pyramid_min_taper_ratio)
+    )
+    return apex_y + best_k, best_body_w, best_top_w, roof_present, r2
 
 
 def _row_extents(mask: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -145,29 +277,39 @@ def fit_wireframe(
         warnings.append("剪影为空，无法拟合线框。")
         return WireframeResult({}, [], _empty_geometry(), False, 0.0, 0.0, "none", warnings)
 
-    left, right, width = _row_extents(mask)
-    valid_rows = np.where(width > 0)[0]
-    apex_y, base_y = int(valid_rows.min()), int(valid_rows.max())
+    # 面内倾角（Roll）校正：将倾斜剪影回正到规范竖直坐标系做宽度剖面拟合，再映射回原坐标
+    roll_deg = _estimate_roll_angle_deg(mask)
+    rot_mat: Optional[np.ndarray] = None
+    work_mask = mask
+    if abs(roll_deg) >= 1.5:
+        ys_m, xs_m = np.where(mask > 0)
+        center = (float(xs_m.mean()), float(ys_m.mean()))
+        work_mask, rot_mat = _rotate_image(mask, -roll_deg, center)
+        if np.count_nonzero(work_mask) < 10:
+            work_mask = mask
+            rot_mat = None
+            roll_deg = 0.0
 
-    width_smooth = _smooth(width)
+    left, right, width = _row_extents(work_mask)
+    valid_rows = np.where(width > 0)[0]
+    if len(valid_rows) == 0:
+        warnings.append("剪影有效行为空，退化为包围盒估计。")
+        return _bbox_fallback(mask, edge_map, warnings, cfg)
+    apex_y, base_y = int(valid_rows.min()), int(valid_rows.max())
+    total_h = float(base_y - apex_y)
+
+    # 自适应平滑窗口：按晶体高度缩放，避免小晶体屋顶被固定 15px 窗口抹平
+    smooth_win = max(3, min(15, int(round(total_h * 0.05)) | 1))
+    width_smooth = _smooth(width, window=smooth_win)
     max_width = float(width_smooth[apex_y:base_y + 1].max())
     if max_width <= 1.0:
         warnings.append("剪影宽度异常，退化为包围盒估计。")
         return _bbox_fallback(mask, edge_map, warnings, cfg)
 
-    total_h = float(base_y - apex_y)
-    # 肩线：从顶部往下，宽度首次达到 0.85*满宽
-    shoulder_y = apex_y
-    for y in range(apex_y, base_y + 1):
-        if width_smooth[y] >= 0.85 * max_width:
-            shoulder_y = y
-            break
-
-    # 自适应判断有没有四棱锥屋顶（晶体是生长过程，早期常是近似纯长方体）：
-    # 顶部要足够窄 + 渐扩段占一定高度，才认定存在屋顶；否则按纯长方体 pyramid_height=0。
-    taper_h = float(shoulder_y - apex_y)
-    top_width = float(width_smooth[apex_y])
-    roof_present = (top_width < cfg.pyramid_top_width_ratio * max_width) and (taper_h >= cfg.pyramid_min_taper_ratio * max(total_h, 1.0))
+    # 两段式分段线性剖面拟合（屋顶渐扩 + 柱体恒宽）
+    shoulder_y, _est_body_w, _est_top_w, roof_present, profile_fit_r2 = _fit_piecewise_profile(
+        width_smooth, apex_y, base_y, cfg
+    )
     if not roof_present:
         # 保底：未检测到屋顶时，按 min_pyramid_fraction 强制一个最小棱锥高度
         # 避免模型变成纯平顶长方体（与实际晶体形状相差过大）
@@ -186,15 +328,19 @@ def fit_wireframe(
     pyramid_height_px = float(shoulder_y - apex_y)
 
     # 关键点：以体中轴 + length_px 构造对称的「长方体+四棱锥」标准线框，
-    # 而非直接连剪影的噪声极值点（绿色剪影轮廓仍保留观测形状用于对照）。
+    # 若做了倾角回正，则逆变换回原 ROI 坐标用于绘制与边缘支持度计算。
     half_len = length_px * 0.5
-    points: Dict[str, Tuple[float, float]] = {
+    points_canon: Dict[str, Tuple[float, float]] = {
         "apex": (body_center_x, float(apex_y)),
         "shoulder_left": (body_center_x - half_len, float(shoulder_y)),
         "shoulder_right": (body_center_x + half_len, float(shoulder_y)),
         "base_left": (body_center_x - half_len, float(base_y)),
         "base_right": (body_center_x + half_len, float(base_y)),
     }
+    if rot_mat is not None:
+        points = {k: _invert_affine_point(pt, rot_mat) for k, pt in points_canon.items()}
+    else:
+        points = points_canon
     roof_edges = [("apex", "shoulder_left"), ("apex", "shoulder_right")] if roof_present else []
     observed_edges = roof_edges + [
         ("shoulder_left", "shoulder_right"),                     # 肩线/顶边
@@ -229,6 +375,8 @@ def fit_wireframe(
         "vertical_to_length_ratio": vertical_ratio,
         "depth_ratio_estimate": width_px / max(length_px, 1.0),
         "shape_prior_confidence": shape_confidence,
+        "roll_angle_deg": float(roll_deg),
+        "profile_fit_r2": float(profile_fit_r2),
         "volume_px3": volume_px3,
     }
 
@@ -258,7 +406,8 @@ def fit_wireframe(
 def _empty_geometry() -> Dict[str, float]:
     return {k: 0.0 for k in
             ("length_px", "width_px", "body_height_px", "pyramid_height_px", "total_height_px",
-             "vertical_to_length_ratio", "depth_ratio_estimate", "shape_prior_confidence", "volume_px3")}
+             "vertical_to_length_ratio", "depth_ratio_estimate", "shape_prior_confidence",
+             "roll_angle_deg", "profile_fit_r2", "volume_px3")}
 
 
 def _bbox_fallback(
@@ -298,6 +447,8 @@ def _bbox_fallback(
         "vertical_to_length_ratio": vertical_ratio,
         "depth_ratio_estimate": width_ratio,
         "shape_prior_confidence": shape_confidence,
+        "roll_angle_deg": 0.0,
+        "profile_fit_r2": 0.0,
         "volume_px3": compute_volume(length_px, width_px, body_height_px, pyramid_height_px),
     }
     warnings.append("使用外接框兜底几何。")

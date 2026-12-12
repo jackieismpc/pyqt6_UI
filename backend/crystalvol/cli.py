@@ -245,6 +245,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_full.add_argument("--expected-volume-max-m3", type=float, default=1.5, help="体积上限报警。默认 1.5。")
     p_full.add_argument("--selection-margin-threshold", type=float, default=0.05,
                         help="候选第一名与第二名分数差低于此值时标记不确定。默认 0.05。")
+
+    # ---- stereo ----
+    p_stereo = sub.add_parser("stereo", help="使用同步左右图片目录/视频与双目标定参数直接恢复 3D 公制体积。")
+    p_stereo.add_argument("left_input", help="左相机输入：图片、图片目录或视频。")
+    p_stereo.add_argument("right_input", help="右相机输入：图片、图片目录或视频。")
+    p_stereo.add_argument("--stereo-parameters", default=None,
+                          help="双目标定参数 JSON；省略时自动查找 params/stereo_camera_parameters.json。")
+    p_stereo.add_argument("--output-dir", default="data/results/stereo", help="输出目录。默认 data/results/stereo。")
+    p_stereo.add_argument("--clean-output", action="store_true", help="运行前清空输出目录。")
+    p_stereo.add_argument("--device", default="auto", help="计算设备：auto/cpu/mps/cuda:0。默认 auto。")
+    p_stereo.add_argument("--max-input-side", type=int, default=2304, help="超大图先缩放到该最长边。默认 2304。")
+    p_stereo.add_argument("--num-frames", type=int, default=7, help="视频均匀抽帧数。默认 7。")
+    p_stereo.add_argument("--no-sam2", action="store_true", help="关闭 SAM2 分割前端，纯靠边缘剪影。")
     return parser
 
 
@@ -306,6 +319,40 @@ def main(argv=None) -> int:
         except (NotImplementedError, RuntimeError) as exc:
             warn(f"第二阶段未执行：{exc}")
             log("第一阶段结果已产出；补齐尺度锚点或外参后可单独运行 stage2。")
+        return 0
+
+    if args.command == "stereo":
+        from .stereo import run_stereo_batch
+
+        base_cfg = Stage1Config(
+            input_path=args.left_input,
+            output_dir=args.output_dir,
+            clean_output=args.clean_output,
+            device=args.device,
+            max_input_side=args.max_input_side,
+            num_frames=args.num_frames,
+            segmentation=SegmentationConfig(enable=not args.no_sam2, device=args.device),
+        )
+        try:
+            summary = run_stereo_batch(
+                args.left_input,
+                args.right_input,
+                args.stereo_parameters,
+                output_dir=args.output_dir,
+                base_cfg=base_cfg,
+                clean_output=args.clean_output,
+            )
+            metric = summary.get("metric") or {}
+            if metric:
+                dims = metric.get("dimensions_cm", {})
+                log(
+                    f"双目 3D 公制体积: {metric.get('volume', 0.0):.2f} cm³ "
+                    f"(L={dims.get('length', 0.0):.2f}, W={dims.get('width', 0.0):.2f}, "
+                    f"Hb={dims.get('body_height', 0.0):.2f}, Hp={dims.get('pyramid_height', 0.0):.2f} cm)"
+                )
+        except Exception as exc:  # noqa: BLE001
+            warn(f"双目重建失败：{type(exc).__name__}: {exc}")
+            return 2
         return 0
 
     return 1

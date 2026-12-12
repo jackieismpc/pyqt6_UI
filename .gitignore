@@ -22,6 +22,9 @@ desktop.ini
 # 临时标定文件
 charuco_*.png
 
+# 本机用户配置（如本机 MVS SDK 路径，不随仓库跨机器共享）
+params/local_settings.json
+
 # Windows 调试脚本
 check_mvs_api.ps1
 debug_windows_pyqt6.ps1

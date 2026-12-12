@@ -12,7 +12,12 @@
 真实推理耗时，全部放到后台线程（app/workers.py），推理期间面板显示「推理中…」优雅等待。
 """
 
-from PyQt6.QtCore import Qt
+import csv
+from datetime import datetime
+from pathlib import Path
+
+from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QFileDialog,
     QMainWindow,
@@ -24,12 +29,16 @@ from PyQt6.QtWidgets import (
 
 from .backend_interface import BackendInterface
 from .camera_config import CameraConfig
+from .camera_params_dialog import CameraParamsDialog
 from .camera_scanner import CameraDevice, scan_cameras
 from .controls import ControlBar
 from .growth_dialog import CrystalGrowthDialog
 from .image_panel import ImagePanel
 from .result_bar import ResultBar
 from .roi_selection_dialog import RoiSelectionDialog
+from .sdk_settings_dialog import SdkSettingsDialog, format_sdk_status_text
+from .startup_dialog import StartupDialog
+from .stereo_input_dialog import StereoInputDialog
 from .widgets import StyledComboBox, apply_card_shadow
 from .workers import RealtimeWorker, RunWorker
 
@@ -45,7 +54,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("透明晶体体积估计 · 可视化")
         self.resize(1280, 820)
 
-        self.backend = BackendInterface(camera_config=camera_config)
+        self._camera_config = camera_config or CameraConfig()
+        self.backend = BackendInterface(camera_config=self._camera_config)
         self.result = None  # 当前 Stage1Result
         self.frame_index = 0  # 当前展示的帧索引
 
@@ -56,6 +66,8 @@ class MainWindow(QMainWindow):
         self._active_camera_ids: list[str] = ["0"]
         self._last_input_path = ""  # 最近一次的输入路径（用于视频回放）
         self._last_input_type = ""  # 最近一次的输入类型
+        self._last_stereo_left = ""
+        self._last_stereo_right = ""
         self._pending_input_path = ""  # 预选时已经选择、可直接运行的输入路径
         self._pending_input_type = ""
         self._preselection: dict | None = None
@@ -110,20 +122,49 @@ class MainWindow(QMainWindow):
 
         # 信号连接
         self.control_bar.runRequested.connect(self.on_run)
+        self.control_bar.cancelRunRequested.connect(self._on_cancel_run_requested)
         self.control_bar.inputTypeChanged.connect(self._on_input_type_changed)
         self.control_bar.preselectionRequested.connect(self._on_preselection_requested)
         self.control_bar.preselectionCleared.connect(self._clear_preselection)
         self.control_bar.captureRequested.connect(self._on_capture_requested)
+        self.control_bar.cameraParamsRequested.connect(self._on_camera_params_requested)
         self.control_bar.stopRealtimeRequested.connect(self._stop_realtime)
         self.control_bar.growthRequested.connect(self._on_growth_requested)
+        self.control_bar.cameraConfigRequested.connect(self._on_camera_config_requested)
+        self.control_bar.sdkSettingsRequested.connect(self._on_sdk_settings_requested)
         self.control_bar.cameraChanged.connect(self._on_camera_changed)
         # 同步初始摄像头 ID（控制栏可能在信号连接前就填充了设备列表）
         self._on_camera_changed(self.control_bar.current_camera_id())
         self.result_bar.frameChanged.connect(self.on_frame_changed)
+        self.result_bar.openOutputDirRequested.connect(self._on_open_output_dir)
+        self.result_bar.exportCsvRequested.connect(self._on_export_csv)
         self.preprocess_selector.currentIndexChanged.connect(self._on_preprocess_changed)
 
+        # 按启动框选择的单目/双目模式同步主窗口状态
+        self._apply_camera_mode()
         # 启动时显示空白占位，等待用户选择输入
         self._show_blank_panels()
+
+    def _apply_camera_mode(self):
+        """按当前 CameraConfig（单目 / 双目）刷新窗口标题、控制栏与预览选项。"""
+        is_stereo = self._camera_config.mode == "stereo"
+        mode_text = "双目 3D 模式" if is_stereo else "单目模式"
+        self.setWindowTitle(f"透明晶体体积估计 · {mode_text}")
+        self.control_bar.set_camera_mode(self._camera_config.mode)
+        if is_stereo:
+            self._clear_preselection()
+        self._sync_stereo_selector_option(has_stereo=is_stereo)
+        self.control_bar.set_status(f"就绪 · 当前为{mode_text}")
+
+    def _sync_stereo_selector_option(self, has_stereo: bool):
+        """按需在中间面板下拉框添加或移除「双目极线/3D重投影」视图。"""
+        idx = self.preprocess_selector.findData("stereo")
+        if has_stereo and idx < 0:
+            self.preprocess_selector.addItem("双目极线/3D重投影", "stereo")
+        elif not has_stereo and idx >= 0:
+            if self.preprocess_selector.currentIndex() == idx:
+                self.preprocess_selector.setCurrentIndex(0)
+            self.preprocess_selector.removeItem(idx)
 
     # ==================================================================
     # 展示刷新
@@ -132,6 +173,13 @@ class MainWindow(QMainWindow):
         """加载一个新的 Stage1Result 并刷新整个界面。"""
         self.result = res
         self.result_bar.set_result(res)
+
+        has_stereo_img = any(bool(fr.images.get("stereo")) for fr in res.frames)
+        self._sync_stereo_selector_option(has_stereo=has_stereo_img or self._camera_config.mode == "stereo")
+        if has_stereo_img:
+            stereo_idx = self.preprocess_selector.findData("stereo")
+            if stereo_idx >= 0:
+                self.preprocess_selector.setCurrentIndex(stereo_idx)
 
         # 有结果后启用生长预测按钮
         self.control_bar.set_growth_enabled(
@@ -194,6 +242,111 @@ class MainWindow(QMainWindow):
         geo = self.result.aggregate_geometry if self.result is not None else None
         dlg = CrystalGrowthDialog(aggregate_geometry_px=geo, parent=self)
         dlg.exec()
+
+    def _on_camera_config_requested(self):
+        """免重启重新打开相机配置窗口（切换单/双目、外参或尺度锚点）。"""
+        if self._realtime or (self._run_worker is not None and self._run_worker.isRunning()):
+            QMessageBox.information(self, "提示", "请先停止当前推理或实时会话后再切换相机配置。")
+            return
+        try:
+            summary = self.backend.camera_parameter_summary()
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "相机参数读取失败", f"无法读取相机参数摘要：\n{exc}")
+            return
+        dlg = StartupDialog(
+            parameter_summary=summary,
+            initial_config=self._camera_config,
+            parent=self,
+        )
+        if dlg.exec() == StartupDialog.DialogCode.Accepted:
+            self._camera_config = dlg.get_config()
+            self.backend.update_camera_config(self._camera_config)
+            self._apply_camera_mode()
+
+    def _on_camera_params_requested(self):
+        """打开实时相机参数（曝光/增益）在线调节对话框。"""
+        if self._rt_worker is None or not self._rt_worker.isRunning():
+            return
+        if not any(cid.startswith("hikrobot:") for cid in self._active_camera_ids):
+            QMessageBox.information(
+                self,
+                "提示",
+                "当前使用的是免驱 OpenCV 摄像头，曝光/增益在线调参仅支持海康 MVS 工业相机。",
+            )
+            return
+        dlg = CameraParamsDialog(
+            camera_ids=self._active_camera_ids,
+            apply_callback=self._rt_worker.request_param_update,
+            parent=self,
+        )
+        dlg.exec()
+
+    def _on_open_output_dir(self):
+        """在系统文件管理器中打开当前结果输出目录。"""
+        if self.result is None or not self.result.output_dir:
+            return
+        out_path = Path(self.result.output_dir)
+        if not out_path.exists():
+            QMessageBox.warning(self, "目录不存在", f"结果目录不存在或已被清理：\n{out_path}")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(out_path.resolve())))
+
+    def _on_export_csv(self):
+        """将当前测量结果（体积、四维尺寸、模式、置信度、双目指标）导出为 CSV。"""
+        if self.result is None:
+            return
+        default_name = f"crystal_volume_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        target, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出测量结果 CSV",
+            default_name,
+            "CSV 表格 (*.csv);;所有文件 (*)",
+        )
+        if not target:
+            return
+        metric = self.result.metric if isinstance(self.result.metric, dict) else {}
+        dims = metric.get("dimensions_cm", {}) if isinstance(metric, dict) else {}
+        stereo = metric.get("stereo_metrics", {}) if isinstance(metric, dict) else {}
+        geom = self.result.aggregate_geometry or {}
+        row = {
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "camera_mode": self._camera_config.mode,
+            "input": self.result.input,
+            "frame_count": self.result.frame_count,
+            "fit_ready_count": self.result.fit_ready_count,
+            "volume_cm3": metric.get("volume", ""),
+            "length_cm": dims.get("length", ""),
+            "width_cm": dims.get("width", ""),
+            "body_height_cm": dims.get("body_height", ""),
+            "pyramid_height_cm": dims.get("pyramid_height", ""),
+            "total_height_cm": dims.get("total_height", ""),
+            "volume_px3": self.result.aggregate_volume_px3,
+            "depth_source": stereo.get("depth_source", geom.get("depth_source", "")),
+            "volume_uncertainty_pct": stereo.get("volume_uncertainty_pct", geom.get("volume_uncertainty_pct", "")),
+            "stereo_baseline_m": stereo.get("baseline_m", ""),
+            "stereo_distance_m": stereo.get("triangulated_distance_m", ""),
+            "stereo_epipolar_error_px": stereo.get("epipolar_error_px", ""),
+            "output_dir": self.result.output_dir or "",
+        }
+        try:
+            with open(target, "w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=list(row.keys()))
+                writer.writeheader()
+                writer.writerow(row)
+            self.control_bar.set_status(f"已导出 CSV：{Path(target).name}")
+        except OSError as exc:
+            QMessageBox.critical(self, "导出失败", f"无法写入 CSV 文件：\n{exc}")
+
+    def _on_sdk_settings_requested(self):
+        """打开海康 MVS SDK 路径设置窗口；保存后热重载并重新扫描摄像头。"""
+        if self._realtime or (self._run_worker is not None and self._run_worker.isRunning()):
+            QMessageBox.information(self, "提示", "请先停止当前推理或实时会话后再修改 SDK 路径。")
+            return
+        dlg = SdkSettingsDialog(parent=self)
+        if dlg.exec() == SdkSettingsDialog.DialogCode.Accepted:
+            self._cameras_scanned = False
+            self._ensure_cameras_scanned()
+            self.control_bar.set_status(f"MVS SDK：{format_sdk_status_text(dlg.sdk_status)}")
 
     def _on_camera_changed(self, device_id: str):
         """用户切换了摄像头选择。"""
@@ -290,56 +443,104 @@ class MainWindow(QMainWindow):
             return
 
         save = self.control_bar.save_results()
+        right_path = None
 
-        if (
-            self._preselection is not None
-            and self._pending_input_path
-            and self._pending_input_type == input_type
-        ):
-            path = self._pending_input_path
-        else:
-            path = self._choose_input(input_type)
-            if not path:
+        if self._camera_config.mode == "stereo":
+            pair = StereoInputDialog.get_stereo_paths(
+                input_type=input_type,
+                initial_left=self._last_stereo_left,
+                initial_right=self._last_stereo_right,
+                parent=self,
+            )
+            if pair is None:
                 return
-
-        if input_type == "video":
-            options = {"num_frames": self.control_bar.num_frames(), "save": save}
-        else:
+            path, right_path = pair
+            self._last_stereo_left, self._last_stereo_right = path, right_path
             options = {"save": save}
-
-        if self._preselection is not None:
-            if self._pending_input_path != path or self._pending_input_type != input_type:
-                self._clear_preselection()
+            if input_type == "video":
+                options["num_frames"] = self.control_bar.num_frames()
+        else:
+            if (
+                self._preselection is not None
+                and self._pending_input_path
+                and self._pending_input_type == input_type
+            ):
+                path = self._pending_input_path
             else:
-                options["preselection"] = dict(self._preselection)
+                path = self._choose_input(input_type)
+                if not path:
+                    return
+
+            if input_type == "video":
+                options = {"num_frames": self.control_bar.num_frames(), "save": save}
+            else:
+                options = {"save": save}
+
+            if self._preselection is not None:
+                if self._pending_input_path != path or self._pending_input_type != input_type:
+                    self._clear_preselection()
+                else:
+                    options["preselection"] = dict(self._preselection)
 
         self._last_input_path = path
         self._last_input_type = input_type
-        self._begin_busy_state(input_type)
-        self._run_worker = RunWorker(self.backend, path, input_type, options)
+        total_hint = self.control_bar.num_frames() if input_type == "video" else 0
+        self._begin_busy_state(input_type, total_hint=total_hint, is_stereo=bool(right_path))
+        self._run_worker = RunWorker(
+            self.backend, path, input_type, options, right_input_path=right_path
+        )
         self._run_worker.resultReady.connect(self._on_run_finished)
+        self._run_worker.progress.connect(self._on_run_progress)
+        self._run_worker.cancelled.connect(self._on_run_cancelled)
         self._run_worker.failed.connect(self._on_run_failed)
         self._run_worker.finished.connect(self._run_worker.deleteLater)
         self._run_worker.finished.connect(self._on_run_worker_finished)
         self._run_worker.start()
 
-    def _begin_busy_state(self, input_type: str):
-        """进入等待态：禁用控件，三面板显示「推理中…」。"""
+    def _begin_busy_state(self, input_type: str, *, total_hint: int = 0, is_stereo: bool = False):
+        """进入等待态：禁用控件，显示进度条与取消按钮，三面板显示「推理中…」。"""
         self.control_bar.set_run_enabled(False)
-        self.control_bar.set_status(f"推理中… · 输入类型：{input_type}")
+        self.control_bar.set_busy_progress(True, done=0, total=total_hint)
+        prefix = "双目 3D 推理中…" if is_stereo else "推理中…"
+        self.control_bar.set_status(f"{prefix} · 输入类型：{input_type}")
         for panel in (self.panel_raw, self.panel_preprocess, self.panel_geometry):
-            panel.set_message("推理中…\n算法运行中，请稍候")
+            panel.set_message(f"{prefix}\n算法运行中，可点击顶部「取消」中断")
+
+    def _on_run_progress(self, done: int, total: int):
+        self.control_bar.set_busy_progress(True, done=done, total=total)
+        unit = "组" if self._camera_config.mode == "stereo" else "帧"
+        if total > 0:
+            self.control_bar.set_status(f"推理中… 第 {done}/{total} {unit}")
+        else:
+            self.control_bar.set_status(f"推理中… 已处理 {done} {unit}")
+
+    def _on_cancel_run_requested(self):
+        if self._run_worker is not None and self._run_worker.isRunning():
+            self.control_bar.set_status("正在取消当前任务…")
+            self._run_worker.cancel()
+
+    def _on_run_cancelled(self):
+        self.control_bar.set_busy_progress(False)
+        self.control_bar.set_run_enabled(True)
+        self.control_bar.set_status("任务已取消")
+        if self.result is not None and self.result.frames:
+            self.refresh_panels()
+        else:
+            self._show_blank_panels()
 
     def _on_run_finished(self, result):
+        self.control_bar.set_busy_progress(False)
         self.control_bar.set_run_enabled(True)
         self.load_and_show(result)
+        mode_tag = "双目 3D " if self._camera_config.mode == "stereo" else ""
         self.control_bar.set_status(
-            f"完成 · 帧数 {result.frame_count} · fit_ready {result.fit_ready_count}/{result.frame_count}")
+            f"{mode_tag}完成 · 帧数 {result.frame_count} · fit_ready {result.fit_ready_count}/{result.frame_count}")
         # 视频输入：在原始面板回放视频
         if self._last_input_type == "video" and self._last_input_path:
             self.panel_raw.set_video(self._last_input_path)
 
     def _on_run_failed(self, message: str):
+        self.control_bar.set_busy_progress(False)
         self.control_bar.set_run_enabled(True)
         self.control_bar.set_status("推理失败")
         self._show_blank_panels()
@@ -461,6 +662,9 @@ class MainWindow(QMainWindow):
         """一张照片处理完：增量刷新中右面板与结果栏（左面板保持实时预览）。"""
         self.result = result
         self.result_bar.set_result(result)
+        has_stereo_img = any(bool(fr.images.get("stereo")) for fr in result.frames)
+        self._sync_stereo_selector_option(has_stereo=has_stereo_img or self._camera_config.mode == "stereo")
+        self.control_bar.set_growth_enabled(bool(result.aggregate_geometry and result.frames))
         # 展示最新并入的这一帧
         self.frame_index = max(0, len(result.frames) - 1)
         self.refresh_panels()

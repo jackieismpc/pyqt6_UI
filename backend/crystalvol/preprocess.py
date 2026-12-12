@@ -55,7 +55,11 @@ def _multi_scale_retinex(gray: np.ndarray, sigmas=(15, 80, 250)) -> np.ndarray:
 
 
 def enhance_lowlight(image_bgr: np.ndarray, cfg: PreprocessConfig) -> np.ndarray:
-    """低光增强：LAB-CLAHE + gamma（+ 可选 MSR + 轻度去噪）。"""
+    """低光增强：LAB 亮度通道 CLAHE + Gamma（+ 可选 MSR + 轻度双边去噪）。
+
+    把 Gamma 提亮放在 LAB 的 L 通道内执行，避免直接对 BGR 三通道做非线性变换时
+    放大暗部色度噪声和偏色。
+    """
     lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB)
     l_channel, a_channel, b_channel = cv2.split(lab)
 
@@ -70,8 +74,8 @@ def enhance_lowlight(image_bgr: np.ndarray, cfg: PreprocessConfig) -> np.ndarray
         msr = _multi_scale_retinex(l_channel)
         l_channel = cv2.addWeighted(l_channel, 0.6, msr, 0.4, 0)
 
+    l_channel = cv2.LUT(l_channel, _gamma_lut(cfg.gamma))
     enhanced = cv2.cvtColor(cv2.merge([l_channel, a_channel, b_channel]), cv2.COLOR_LAB2BGR)
-    enhanced = cv2.LUT(enhanced, _gamma_lut(cfg.gamma))
 
     if cfg.denoise:
         # 轻度双边滤波：抑制水珠/散景噪点，同时尽量保住棱线
@@ -80,11 +84,14 @@ def enhance_lowlight(image_bgr: np.ndarray, cfg: PreprocessConfig) -> np.ndarray
 
 
 def compute_specular_mask(image_bgr: np.ndarray, cfg: PreprocessConfig) -> np.ndarray:
-    """检测镜面高光区域，返回膨胀后的掩膜（uint8 0/255）。"""
-    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
-    percentile_value = float(np.percentile(gray, float(cfg.specular_percentile)))
+    """检测镜面高光区域（HSV 亮度+低饱和度联合判定），返回膨胀后的掩膜（uint8 0/255）。"""
+    hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
+    s_channel = hsv[:, :, 1]
+    v_channel = hsv[:, :, 2]
+    percentile_value = float(np.percentile(v_channel, float(cfg.specular_percentile)))
     threshold = max(percentile_value, float(cfg.specular_min_value))
-    mask = (gray >= threshold).astype(np.uint8) * 255
+    # 典型镜面反射为高亮度且低饱和度；同时保留绝对过曝区（>=252）兜底。
+    mask = (((v_channel >= threshold) & (s_channel <= 45)) | (v_channel >= 252)).astype(np.uint8) * 255
     if cfg.specular_dilate > 0:
         ksize = int(cfg.specular_dilate) | 1  # 保证奇数
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))

@@ -276,6 +276,26 @@ async def camera_end():
     return {"ok": True}
 
 
+@app.get("/api/sdk/status")
+async def sdk_status():
+    """查询本机海康 MVS SDK 路径解析与导入状态。"""
+    from app.sdk_config import setup_mvs_runtime
+
+    return {"sdk": setup_mvs_runtime(verify_import=True).to_dict()}
+
+
+@app.post("/api/sdk/config")
+async def sdk_config(
+    sdk_path: Optional[str] = Form(None),
+    persist: bool = Form(True),
+):
+    """设置/清空本机海康 MVS SDK 路径并立即热重载验证。"""
+    from app.sdk_config import apply_and_save_mvs_sdk_path
+
+    status = apply_and_save_mvs_sdk_path(sdk_path, persist=bool(persist))
+    return {"sdk": status.to_dict()}
+
+
 @app.get("/api/health")
 async def health():
     return {"ok": True}

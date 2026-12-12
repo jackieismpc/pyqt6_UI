@@ -76,19 +76,26 @@ Linux/macOS 首次使用时执行一次 `chmod +x start_offline.sh`；之后即�
 
 预选框只需要覆盖晶体并保留少量上下文，不等同于精确分割轮廓；最终轮廓仍由后端自动细化。再次点击「取消预选」即可恢复自动定位。预选结果会写入输出 JSON，并在叠加图中以青色显示人工锚点、黄色显示当前处理搜索窗。
 
-### 单相机/双相机实时采集
+### 单目 / 双目 3D 模式与实时采集
 
-进入「实时」后，界面可以选择相机 A、相机 B 和触发方式：
+启动时在「相机配置」对话框中选择 **单目相机** 或 **双相机（双目 3D）**，进入主界面后也可点击顶部「单目/双目 3D · 配置」免重启随时切换：
 
-- 只选择相机 A：单相机拍摄；
-- 同时选择相机 A/B：一次「同步触发」得到左右两张图，并作为一个双视图组加入拟合；
-- 「软件触发」会对两台海康相机分别调用 MVS 的 `TriggerSoftware`；
-- 「硬件触发」会配置两台相机的 Line 0，并等待外部触发脉冲；
-- 双相机运行时若存在 `params/camera_parameters_left.json` 和
-  `params/camera_parameters_right.json`，程序会分别使用左右内参去畸变。
+- **单目模式**：支持单路径视频/图片目录与实时单相机拍摄；支持首帧人工预选、倾角校正、分段线性肩线拟合以及旋转长方体投影包络深度估计；
+- **双目 3D 模式**：
+  - 离线批处理：点击「选择双目并运行」可一次选择左右相机图片目录或左右同步视频（命令行可用 `uv run python backend/run.py stereo <左输入> <右输入>`）；
+  - 实时双相机：选择相机 A/B 与触发方式（「软件触发」分别调用两台海康相机 `TriggerSoftware`；「硬件触发」等待 Line 0 外部脉冲），一次触发得到左右同步对并直接计算真实 3D 公制体积；
+  - 若存在 `params/stereo_camera_parameters.json`（含左右内参及 `R/T`），后端按光轴夹角自动选择近似平行极线校正或大夹角双视角投影，完成无外参三角化测距与双视角 3D 参数化模型联合优化，并输出「双目极线/3D重投影」诊断图；
+  - 实时模式下点击「相机参数」可在线调节海康相机的曝光时间与增益，无需切回 MVS Viewer。
 
-双视图实时会话复用现有的跨帧几何拟合，并在输出 JSON 中记录每帧的 `camera_id`。
-双目标定图采集、左右内参和相对位姿标定命令见 [calibration/README.md](calibration/README.md)。
+### 跨机器海康 MVS SDK 路径配置
+
+程序优先按当前操作系统常用默认位置自动搜索海康 MVS SDK（如 macOS `/Library/MVS_SDK`、Windows `D:\MVS` / `C:\Program Files (x86)\MVS`、Linux `/opt/Client` / `/opt/MVS`）。换机部署到自定义安装路径时，可通过以下任一方式配置（无需重启程序）：
+
+1. 启动框「海康 MVS SDK → 设置路径…」或主界面顶部「SDK 设置」按钮（支持浏览目录、测试导入与立即刷新海康相机列表）；
+2. 环境变量 `CRYSTAL_MVS_SDK_PATH`（或在标定采集命令传 `--mvs-sdk-path`）；
+3. Web 服务 API：`GET /api/sdk/status`、`POST /api/sdk/config`。
+
+手动路径按操作系统分别持久化到项目本地 `params/local_settings.json`（已加入 `.gitignore`，macOS 与 Windows 之间拷贝项目互不冲突）。双目标定图采集、左右内参和相对位姿标定命令见 [calibration/README.md](calibration/README.md)。
 
 启动脚本会检查 Python 3.13、核心依赖、SAM2/PiDiNet/HED/YOLO 本地权重和相机参数文件。若权重显示为几百字节的文本指针，说明 LFS 没有拉取成功：运行 `git lfs pull`，或从已有机器复制 `backend/weights/` 下的四个真实权重文件。权重较大但属于模型资产，继续由 Git LFS 跟踪；原始视频、图片和结果不应放入 Git。
 
@@ -245,13 +252,25 @@ uv run python backend/run.py full /path/to/input \
 分数差和 `ambiguous` 标记。分数差低于 `--selection-margin-threshold` 时仍会返回
 最佳结果，但会明确提示候选接近，需要人工或更多视角复核。
 
+### 双目 3D 离线批处理
+
+完成双目标定生成 `params/stereo_camera_parameters.json` 后，可直接对同步左右图片目录或左右视频运行双目 3D 重建（无需外参或尺度锚点）：
+
+```bash
+uv run python backend/run.py stereo data/stereo/left data/stereo/right \
+  --stereo-parameters params/stereo_camera_parameters.json \
+  --output-dir data/results/stereo \
+  --clean-output
+```
+
 ## 单目重建与物理约束
 
-模型仍以“长方体 + 四棱锥”为可解释几何先验，但不再要求用户为每种晶体手工指定一个固定深度比例：
+模型仍以“长方体 + 四棱锥”为可解释几何先验，并针对单目拍摄做了多项精度优化：
 
-- 剪影宽度剖面自动检测 apex、肩线、底部和屋顶高度；
-- 侧向深度比例根据总高/可见长度、屋顶比例自适应，在 tall、balanced、boxy 形状间连续变化；
-- 输出 `depth_ratio_estimate` 和 `shape_prior_confidence`，明确区分观测值与单目先验；
+- 剪影主轴二阶矩自动校正面内倾角（Roll），并在规范竖直坐标系下用自适应平滑与分段线性模型联合拟合屋顶与柱体肩线；
+- 侧向深度比例根据总高/可见长度、屋顶比例自适应，多视角旋转序列采用旋转长方体投影包络 $P(\phi)=L|\cos\phi|+W|\sin\phi|$ 反解 $(L, W)$；
+- 预处理采用 LAB-L 通道 Gamma 提亮与 HSV 低饱和高光抑制，SAM2 结合背景负点与边缘对齐度择优；
+- 输出 `depth_ratio_estimate`、`shape_prior_confidence`、`roll_angle_deg` 和 `profile_fit_r2`，明确区分观测值与单目先验；
 - 视频、图片目录和实时多拍会用跨帧共识降低反光、遮挡和单帧分割错误的影响。
 
 单目图像无法从数学上唯一恢复被遮挡的深度，所以这个深度仍是可解释先验；要提高绝对精度，应使用多个角度、可靠外参或尺度锚点。后端还会把晶体长边限制在 **1–70 cm**；实时序列中单帧突然收缩超过 25% 会标记为异常，不会让异常帧成为下一帧的生长基准，但原始结果仍保留供诊断。

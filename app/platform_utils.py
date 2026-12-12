@@ -13,6 +13,14 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from .sdk_config import (
+    MVSSdkStatus,
+    default_mvs_root_candidates,
+    mvs_library_filename,
+    resolve_mvs_sdk_status,
+    setup_mvs_runtime,
+)
+
 logger = logging.getLogger(__name__)
 
 # ---- 平台检测 ----
@@ -40,153 +48,58 @@ def os_label() -> str:
 
 # ---- MVS SDK 路径（海康机器人工业相机）----
 
-# 常见 MVS SDK 安装根目录
-if is_macos():
-    _MVS_ROOT_CANDIDATES = [
-        "/Library/MVS_SDK",
-    ]
-    _MVS_DYLIB_NAME = "libMvCameraControl.dylib"
-elif is_windows():
-    _MVS_ROOT_CANDIDATES = [
-        r"D:\MVS",
-        r"C:\Program Files (x86)\MVS",
-        r"C:\Program Files\MVS",
-        r"C:\Program Files (x86)\MvToolKit",
-        r"C:\Program Files\MvToolKit",
-    ]
-    _MVS_DYLIB_NAME = "MvCameraControl.dll"
-else:  # linux
-    _MVS_ROOT_CANDIDATES = [
-        "/opt/Client",       # MVS 5.x 默认安装路径
-        "/opt/MVS",
-        "/usr/local/MVS",
-    ]
-    _MVS_DYLIB_NAME = "libMvCameraControl.so"
+_MVS_ROOT_CANDIDATES = default_mvs_root_candidates()
+_MVS_DYLIB_NAME = mvs_library_filename()
 
 
-def _find_mvs_root() -> Optional[Path]:
-    """探测当前系统上的 MVS SDK 安装目录。"""
-    for candidate in _MVS_ROOT_CANDIDATES:
-        p = Path(candidate)
-        if p.is_dir():
-            return p
-    return None
+def mvs_sdk_status(explicit_path: Optional[str | Path] = None) -> MVSSdkStatus:
+    """返回当前 MVS SDK 路径探测状态（按运行时 > 环境变量 > 本地配置 > 默认目录）。"""
+    return resolve_mvs_sdk_status(explicit_path)
 
 
 def mvs_sdk_root() -> Optional[Path]:
-    """MVS SDK 根目录（跨平台）。"""
-    return _find_mvs_root()
+    """MVS SDK 根目录（跨平台，支持自定义路径配置）。"""
+    status = resolve_mvs_sdk_status()
+    return Path(status.resolved_root) if status.resolved_root else None
 
 
 def mvs_python_path() -> Optional[Path]:
     """MVS SDK 的 Python 绑定目录（MvImport/）。"""
-    root = _find_mvs_root()
-    if root is None:
-        return None
-
-    # Linux aarch64: <root>/Samples/aarch64/Python/MvImport
-    # Linux x86_64:  <root>/Samples/x86_64/Python/MvImport
-    # macOS:         <root>/Samples/Python/MvImport
-    # Windows:       <root>/Development/Samples/Python/MvImport
-    #               <root>/Samples/Python/MvImport
-    candidates = []
-    if is_linux():
-        arch = platform.machine()  # "aarch64", "x86_64", etc.
-        candidates.append(f"Samples/{arch}/Python/MvImport")
-    candidates.extend([
-        "Samples/Python/MvImport",
-        "Development/Samples/Python/MvImport",
-    ])
-    for sub in candidates:
-        p = root / sub
-        if p.is_dir():
-            return p
-    return None
+    status = resolve_mvs_sdk_status()
+    return Path(status.python_path) if status.python_path else None
 
 
 def mvs_library_dir() -> Optional[Path]:
     """MVS SDK 的 Native 库目录（含 dylib/dll/so）。"""
-    root = _find_mvs_root()
-    if root is None:
-        return None
-    # macOS: <root>/lib
-    # Windows: <root>/Development/Libraries/win64
-    # Linux: <root>/lib/<arch> (MVS 5.x), <root>/lib, <root>/lib64
-    if is_macos():
-        candidates = ["lib"]
-    elif is_windows():
-        candidates = ["Development/Libraries/win64", "Development/Libraries/x64"]
-    else:
-        arch = platform.machine()  # "aarch64", "x86_64"
-        candidates = [
-            f"lib/{arch}",
-            "lib",
-            "lib64",
-        ]
-    for sub in candidates:
-        p = root / sub
-        if p.is_dir():
-            return p
-    return None
+    status = resolve_mvs_sdk_status()
+    return Path(status.library_dir) if status.library_dir else None
 
 
 def mvs_library_path() -> Optional[Path]:
     """MVS SDK Native 库的完整路径。"""
-    lib_dir = mvs_library_dir()
-    if lib_dir is None:
-        return None
-    p = lib_dir / _MVS_DYLIB_NAME
-    return p if p.is_file() else None
+    status = resolve_mvs_sdk_status()
+    return Path(status.library_path) if status.library_path else None
 
 
-def setup_mvs_import() -> bool:
+def setup_mvs_import(explicit_path: Optional[str | Path] = None) -> bool:
     """在 import MvCameraControl_class 前调用，设置 Python 路径和 Native 库路径。
 
-    返回 True 表示 SDK 可用。
+    返回 True 表示 SDK 路径就绪。
     """
-    run_python_path = mvs_python_path()
-    if run_python_path is None:
-        logger.debug("未找到 MVS SDK 安装目录")
+    status = setup_mvs_runtime(explicit_path, verify_import=False)
+    if not status.available:
+        logger.debug("未找到 MVS SDK: %s", status.error)
         return False
-
-    python_path_str = str(run_python_path)
-    if python_path_str not in sys.path:
-        sys.path.insert(0, python_path_str)
-
-    # Native 库路径准备
-    lib_path = mvs_library_path()
-    if lib_path is None:
-        logger.debug("MVS SDK Python 绑定存在，但未找到 %s", _MVS_DYLIB_NAME)
-        # 仍然尝试导入（系统可能已配好库搜索路径）
-    else:
-        lib_dir_str = str(lib_path.parent)
-        if is_windows():
-            try:
-                os.add_dll_directory(lib_dir_str)
-            except AttributeError:
-                # Python < 3.8 不支持 add_dll_directory
-                os.environ["PATH"] = lib_dir_str + os.pathsep + os.environ.get("PATH", "")
-        elif is_linux():
-            ld_path = os.environ.get("LD_LIBRARY_PATH", "")
-            if lib_dir_str not in ld_path:
-                os.environ["LD_LIBRARY_PATH"] = (
-                    lib_dir_str + (":" + ld_path if ld_path else "")
-                )
-        # macOS: dyld 已从标准路径搜索，无需额外设置
-
     return True
 
 
-def ensure_mvs_importable() -> bool:
+def ensure_mvs_importable(explicit_path: Optional[str | Path] = None) -> bool:
     """确保 MVS SDK Python 模块可导入。返回 True 表示可用。
 
-    供 camera_scanner 和 workers 共用。
+    供 camera_scanner、hikrobot_camera 和 workers 共用。
     """
-    if not setup_mvs_import():
+    status = setup_mvs_runtime(explicit_path, verify_import=True)
+    if not status.importable:
+        logger.debug("MVS SDK 不可导入: %s", status.error)
         return False
-    try:
-        import MvCameraControl_class  # noqa: F401
-        return True
-    except (ImportError, OSError) as exc:
-        logger.debug("MVS SDK 导入失败: %s", exc)
-        return False
+    return True

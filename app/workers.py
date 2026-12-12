@@ -19,30 +19,66 @@ from .models import Stage1Result
 
 
 class RunWorker(QThread):
-    """一次性推理（视频 / 图片目录）。"""
+    """一次性推理（单目视频/图片目录，或双目左右视频/左右图片目录）。"""
 
     resultReady = pyqtSignal(object)
+    progress = pyqtSignal(int, int)  # (done_count, total_hint; 0 表示未知总数)
+    cancelled = pyqtSignal()
     failed = pyqtSignal(str)
 
-    def __init__(self, backend: BackendInterface, input_path: str,
-                 input_type: str, options: Optional[dict] = None, parent=None):
+    def __init__(
+        self,
+        backend: BackendInterface,
+        input_path: str,
+        input_type: str,
+        options: Optional[dict] = None,
+        right_input_path: Optional[str] = None,
+        parent=None,
+    ):
         super().__init__(parent)
         self._backend = backend
         self._input_path = input_path
+        self._right_input_path = right_input_path
         self._input_type = input_type
         self._options = options or {}
 
     def run(self) -> None:
+        total_hint = int(self._options.get("num_frames", 0)) if self._input_type == "video" else 0
+
+        def _on_progress(done: int) -> None:
+            if not self.isInterruptionRequested():
+                self.progress.emit(int(done), total_hint)
+
         try:
             if self.isInterruptionRequested():
+                self.cancelled.emit()
                 return
-            result: Stage1Result = self._backend.run(
-                self._input_path, self._input_type, self._options,
-            )
-            if not self.isInterruptionRequested():
+            if self._right_input_path:
+                result: Stage1Result = self._backend.run_stereo(
+                    self._input_path,
+                    self._right_input_path,
+                    self._input_type,
+                    self._options,
+                    progress_callback=_on_progress,
+                    should_cancel=self.isInterruptionRequested,
+                )
+            else:
+                result = self._backend.run(
+                    self._input_path,
+                    self._input_type,
+                    self._options,
+                    progress_callback=_on_progress,
+                    should_cancel=self.isInterruptionRequested,
+                )
+            if self.isInterruptionRequested():
+                self.cancelled.emit()
+            else:
                 self.resultReady.emit(result)
         except Exception as exc:  # noqa: BLE001
-            self.failed.emit(str(exc))
+            if self.isInterruptionRequested() or type(exc).__name__ == "Stage1Cancelled":
+                self.cancelled.emit()
+            else:
+                self.failed.emit(str(exc))
 
     def cancel(self) -> None:
         self.requestInterruption()
@@ -126,6 +162,38 @@ class RealtimeWorker(QThread):
         self._state_lock = threading.Lock()
         self._latest_frames: list[MVSFrame | None] = [None] * len(self._camera_ids)
         self._readers: list[object] = []
+        self._pending_param_updates: list[tuple[int, dict]] = []
+
+    def request_param_update(self, target_index: int, params: dict) -> None:
+        """线程安全地排队在线相机参数更新（曝光/增益），由工作线程应用。"""
+        with self._state_lock:
+            self._pending_param_updates.append((int(target_index), dict(params)))
+
+    def _apply_pending_param_updates(self) -> None:
+        with self._state_lock:
+            if not self._pending_param_updates:
+                return
+            updates = list(self._pending_param_updates)
+            self._pending_param_updates.clear()
+        for target_index, params in updates:
+            indices = range(len(self._readers)) if target_index < 0 else [target_index]
+            for idx in indices:
+                if not (0 <= idx < len(self._readers)):
+                    continue
+                reader = self._readers[idx]
+                if not isinstance(reader, HikRobotCamera):
+                    continue
+                try:
+                    if params.get("auto_exposure"):
+                        reader.set_enum("ExposureAuto", "Continuous")
+                    elif params.get("exposure_us") is not None:
+                        reader.configure_fixed_imaging(exposure_us=float(params["exposure_us"]))
+                    if params.get("auto_gain"):
+                        reader.set_enum("GainAuto", "Continuous")
+                    elif params.get("gain") is not None:
+                        reader.configure_fixed_imaging(gain=float(params["gain"]))
+                except Exception as exc:  # noqa: BLE001
+                    self.error.emit(f"相机参数更新失败：{exc}")
 
     def _is_running(self) -> bool:
         with self._state_lock:
@@ -219,6 +287,7 @@ class RealtimeWorker(QThread):
             last_preview = 0.0
             preview_interval = 1.0 / 15.0
             while self._is_running():
+                self._apply_pending_param_updates()
                 if self._trigger_mode == "software":
                     if self._pop_capture_request():
                         self._trigger_pair()

@@ -158,21 +158,103 @@ class CrystalSegmenter:
         ], dtype=np.int32)
 
     @staticmethod
-    def _box_center_points(bbox) -> tuple:
-        """在框内取中心 + 四个内偏点作为 SAM2 正点提示，帮助锁定透明晶体主体。"""
+    def _box_center_points(
+        bbox,
+        image_shape: Tuple[int, int],
+        specular_mask: Optional[np.ndarray] = None,
+    ) -> tuple:
+        """构造正/负提示点：框内 5 个正点（避开高光）+ 框外背景角点作为负点。"""
+        h, w = image_shape
         x1, y1, x2, y2 = map(float, bbox)
         cx, cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
         dx, dy = (x2 - x1) * 0.22, (y2 - y1) * 0.22
-        pts = np.array([
-            [cx, cy], [cx - dx, cy], [cx + dx, cy], [cx, cy - dy], [cx, cy + dy],
-        ], dtype=np.float32)
-        labels = np.ones(len(pts), dtype=np.int32)
+        raw_pos = [
+            (cx, cy), (cx - dx, cy), (cx + dx, cy), (cx, cy - dy), (cx, cy + dy),
+        ]
+        pos_pts: list[list[float]] = []
+        for px, py in raw_pos:
+            ix = int(np.clip(round(px), 0, w - 1))
+            iy = int(np.clip(round(py), 0, h - 1))
+            if specular_mask is not None and specular_mask.shape[:2] == (h, w) and specular_mask[iy, ix] > 0:
+                continue
+            pos_pts.append([float(ix), float(iy)])
+        if not pos_pts:
+            pos_pts.append([float(np.clip(cx, 0, w - 1)), float(np.clip(cy, 0, h - 1))])
+
+        # 负点：取 ROI 四角落在 prompt box 外的背景点，抑制 SAM2 把整幅暗背景并入掩膜
+        margin_x = max(2.0, w * 0.04)
+        margin_y = max(2.0, h * 0.04)
+        corner_candidates = [
+            (margin_x, margin_y),
+            (w - 1 - margin_x, margin_y),
+            (margin_x, h - 1 - margin_y),
+            (w - 1 - margin_x, h - 1 - margin_y),
+        ]
+        neg_pts: list[list[float]] = []
+        for nx, ny in corner_candidates:
+            if not (x1 <= nx <= x2 and y1 <= ny <= y2):
+                neg_pts.append([float(nx), float(ny)])
+
+        pts = np.array(pos_pts + neg_pts, dtype=np.float32)
+        labels = np.array([1] * len(pos_pts) + [0] * len(neg_pts), dtype=np.int32)
         return pts, labels
 
-    def _run_sam2(self, image_bgr, bbox, positive_point=None):
+    @staticmethod
+    def _select_best_sam2_mask(
+        masks: np.ndarray,
+        scores: np.ndarray,
+        edge_map: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, float]:
+        """从 SAM2 multimask 候选中结合边缘对齐度与面积合理性择优。"""
+        scores_arr = np.asarray(scores, dtype=np.float32).reshape(-1)
+        best_idx = 0
+        best_total = -1.0
+        edge_dilated = None
+        if edge_map is not None and edge_map.size > 0 and np.any(edge_map > 0):
+            edge_dilated = cv2.dilate(
+                (edge_map > 0).astype(np.uint8),
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+            )
+        for idx in range(len(masks)):
+            m = (np.asarray(masks[idx]) > 0).astype(np.uint8)
+            area_ratio = float(m.mean())
+            # 面积合理性：0.03~0.70 视为理想区间，避免吞掉整幅背景或只剩噪点
+            if 0.03 <= area_ratio <= 0.70:
+                area_score = 1.0
+            elif area_ratio < 0.03:
+                area_score = float(np.clip(area_ratio / 0.03, 0.0, 1.0))
+            else:
+                area_score = float(np.clip(1.0 - (area_ratio - 0.70) / 0.30, 0.0, 1.0))
+
+            edge_score = 0.5
+            if edge_dilated is not None and edge_dilated.shape[:2] == m.shape[:2]:
+                boundary = cv2.morphologyEx(
+                    m * 255,
+                    cv2.MORPH_GRADIENT,
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+                ) > 0
+                b_count = int(boundary.sum())
+                if b_count > 0:
+                    edge_score = float(np.count_nonzero(boundary & (edge_dilated > 0)) / b_count)
+
+            raw_score = float(np.clip(scores_arr[idx], 0.0, 1.0))
+            total = 0.50 * raw_score + 0.30 * edge_score + 0.20 * area_score
+            if total > best_total:
+                best_total = total
+                best_idx = idx
+        return (np.asarray(masks[best_idx], np.uint8) * 255), float(scores_arr[best_idx])
+
+    def _run_sam2(
+        self,
+        image_bgr,
+        bbox,
+        positive_point=None,
+        specular_mask: Optional[np.ndarray] = None,
+        edge_map: Optional[np.ndarray] = None,
+    ):
         predictor = self._load_sam2()
         predictor.set_image(cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB))
-        points, labels = self._box_center_points(bbox)
+        points, labels = self._box_center_points(bbox, image_bgr.shape[:2], specular_mask=specular_mask)
         if positive_point is not None:
             # 把定位阶段给的晶体质心作为额外正点，帮助锁定主体（而非框内背景）
             points = np.vstack([np.asarray(positive_point, np.float32).reshape(1, 2), points]).astype(np.float32)
@@ -186,8 +268,7 @@ class CrystalSegmenter:
             )
         if masks is None or len(masks) == 0:
             raise RuntimeError("SAM2 未返回掩膜。")
-        best = int(np.argmax(np.asarray(scores, np.float32)))
-        return (np.asarray(masks[best], np.uint8) * 255), float(np.asarray(scores, np.float32).reshape(-1)[best])
+        return self._select_best_sam2_mask(masks, scores, edge_map=edge_map)
 
     def _largest_component(self, mask):
         """只保留最大连通域（对应「只取最大晶体」）。"""
@@ -208,12 +289,16 @@ class CrystalSegmenter:
         image_bgr: np.ndarray,
         prompt_box: Optional[Sequence[float]] = None,
         positive_point: Optional[Sequence[float]] = None,
+        specular_mask: Optional[np.ndarray] = None,
+        edge_map: Optional[np.ndarray] = None,
     ) -> SegmentationResult:
         """对一张图分割出最大晶体掩膜。
 
         prompt_box:      定位阶段给的晶体框（图像坐标）。给了就直接用它提示 SAM2，
                          不再走「中心先验框」——这对小晶体至关重要。
         positive_point:  晶体质心正点，作为额外提示。
+        specular_mask:   可选高光掩膜，避免正点落在镜面反光上。
+        edge_map:        可选边缘图，用于多掩膜候选的边缘对齐择优。
         """
         warnings: List[str] = []
         if prompt_box is not None:
@@ -222,7 +307,13 @@ class CrystalSegmenter:
         else:
             box, conf, label, mode = self._pick_box(image_bgr, warnings)
         expanded = self._expand_box(box, image_bgr.shape[:2])
-        mask, score = self._run_sam2(image_bgr, expanded, positive_point=positive_point)
+        mask, score = self._run_sam2(
+            image_bgr,
+            expanded,
+            positive_point=positive_point,
+            specular_mask=specular_mask,
+            edge_map=edge_map,
+        )
         mask = self._largest_component(mask)
         return SegmentationResult(
             mask=mask,

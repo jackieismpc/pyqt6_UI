@@ -2,24 +2,30 @@
 
 `app/` 只负责桌面交互和展示，不解析相机参数文件，也不在主线程执行推理。后端唯一适配点是 `backend_interface.py`。
 
-## 启动流程
+## 启动流程与免重启切换
 
-根目录 `main.py` 创建 `BackendInterface`，先请求后端的轻量相机参数摘要，再打开启动配置对话框。对话框只保存以下 UI 选项：
+根目录 `main.py` 创建 `BackendInterface`，先请求后端的轻量相机参数摘要，再打开启动配置对话框。对话框保存以下 UI 选项：
 
-- `mode`：当前单目模式；
+- `mode`：`monocular`（单目）或 `stereo`（双目 3D）；
+- `stereo_parameter_path`：双目模式下可选指定 `params/stereo_camera_parameters.json`；
 - `extrinsic_index`：选择后端参数中的外参组；
 - `scale_anchor_edge` / `scale_anchor_value`：可选的真实边长锚点，单位 cm；
-- `parameter_path`：可选显式 JSON 路径。
+- `parameter_path`：可选显式 JSON 路径；
+- **海康 MVS SDK 路径**：启动框展示当前自动搜索/配置状态，点击「设置路径…」可浏览目录、测试导入并保存到本地 `params/local_settings.json`（按 OS 独立保存，不提交 Git）。
 
-内参矩阵、畸变系数、外参单位和相机距离始终由 `backend/crystalvol/camera_parameters.py` 读取。这样前后端不会各自维护一份格式或产生不同的优先级。
+进入主窗口后，顶部控制栏提供「单目/双目 3D · 配置」与「SDK 设置」按钮，支持免重启切换模式、外参、尺度锚点或热重载 MVS SDK 路径。
 
-## 输入模式
+内参矩阵、畸变系数、外参单位、双目 `R/T` 和相机距离始终由 `backend/crystalvol/camera_parameters.py` 读取。这样前后端不会各自维护一份格式或产生不同的优先级。
+
+## 输入模式与交互体验
 
 顶部控制栏支持：
 
-1. **视频**：均匀抽帧，对同一晶体做跨帧共识；
-2. **图片目录**：目录内图片视为同一晶体的不同视角；
-3. **实时摄像头**：支持单相机或相机 A/B 双视图；软件触发时一次按钮操作会分别调用两个 MVS 句柄的 `TriggerSoftware`，硬件触发时等待 Line 0 外部脉冲。
+1. **视频**：单目模式选单个视频均匀抽帧；双目模式通过 `StereoInputDialog` 一次选择同步左/右视频；
+2. **图片目录**：单目模式选单个目录；双目模式一次选择同步左/右图片目录；
+3. **实时摄像头**：支持单相机或相机 A/B 双视图；软件触发分别调用两个 MVS 句柄的 `TriggerSoftware`，硬件触发等待 Line 0 外部脉冲；点击「相机参数」可在实时预览期间在线调节海康相机的曝光时间与增益。
+
+批处理运行期间顶部显示实时进度条与「取消」按钮，可随时安全中断任务。结果加载后，双目模式在中间面板自动提供「双目极线/3D重投影」诊断图；底部结果栏支持一键「打开目录」与「导出 CSV」（UTF-8 BOM）。
 
 “保存结果”关闭时使用系统临时目录；打开时写入 `data/results/<时间戳>/`。所有中间图都通过后端返回的结果路径加载，不把大图缓存到 Qt 对象之外。
 
@@ -42,10 +48,11 @@
 
 - `models.py`：`Stage1Result`、`FrameResult` 和置信度计算；
 - `image_panel.py`：三面板等比显示，图片缺失时显示可读的占位提示；
-- `result_bar.py`：总体体积、当前帧质量和警告；
+- `result_bar.py`：总体体积、深度来源与不确定性、双目指标 tooltip、一键打开目录与导出 CSV；
 - `main_window.py`：只编排信号与展示，不实现图像算法；
 - `camera_config.py`：仅保存 UI 选择，不保存 K、畸变或外参；
-- `platform_utils.py` / `camera_scanner.py`：处理平台相关的工业相机发现和 DLL 加载。
+- `sdk_config.py` / `sdk_settings_dialog.py` / `platform_utils.py` / `camera_scanner.py`：处理跨平台 MVS SDK 路径配置、热重载、工业相机发现和动态库加载；
+- `stereo_input_dialog.py` / `camera_params_dialog.py`：双目离线双路径选择对话框与实时相机曝光/增益在线调参对话框。
 
 ## 调试方式
 

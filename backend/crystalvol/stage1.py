@@ -251,8 +251,13 @@ def _process_frame(
                 )
                 if prompt_box[2] - prompt_box[0] < 3 or prompt_box[3] - prompt_box[1] < 3:
                     prompt_box = None
+            coarse_roi_edge = canny_edge_map(roi_bgr, cfg.edge)
             sam2_mask = segmenter.segment(
-                roi_bgr, prompt_box=prompt_box, positive_point=point
+                roi_bgr,
+                prompt_box=prompt_box,
+                positive_point=point,
+                specular_mask=specular_roi,
+                edge_map=coarse_roi_edge,
             ).mask
             sam2_used = True
         except Exception as exc:
@@ -378,18 +383,72 @@ def _volume_uncertainty_pct(depth_source: str, confidence: float) -> float:
     多视角投影范围是观测约束，误差带更小；纯单视角形状先验默认至少 ±20%。
     """
     conf = float(np.clip(confidence, 0.0, 1.0))
-    if depth_source == "cross_frame_projection_range":
-        return round(10.0 + (1.0 - conf) * 15.0, 1)
+    if depth_source in {"cross_frame_projection_envelope", "cross_frame_projection_range"}:
+        return round(8.0 + (1.0 - conf) * 14.0, 1)
     return round(20.0 + (1.0 - conf) * 40.0, 1)
+
+
+def _estimate_cross_frame_length_width(
+    length_vals: np.ndarray,
+    weights: np.ndarray,
+    fallback_ratio: float,
+    min_spread: float,
+) -> tuple[float, float, str, float]:
+    """从多帧投影宽度序列反解底面 (L, W)。
+
+    对于绕竖轴旋转的长方体底面 (L × W)，正交投影宽度为 P(φ) = L|cos φ| + W|sin φ|，
+    其极小值 P_min = min(L, W)，极大值 P_max = sqrt(L² + W²)（底面对角线）。
+    当有效帧数 ≥ 4 且观测跨度足够时，利用稳健分位 (Q10, Q90) 反解：
+        W = P_min,  L = sqrt(max(P_max² - P_min², P_min²))
+    避免旧版直接取上半均值作 L 导致对角线高估。
+    """
+    # 旋转长方体投影宽度分布明显左偏（大部分角度接近对角线，仅少数侧视图接近 W），
+    # 过严的 3.5*MAD 会把合法侧视图误剔除；这里用 max(3.5*MAD, 0.35*median) 仅剔除极端故障帧。
+    med_raw = float(np.median(length_vals))
+    mad_raw = float(np.median(np.abs(length_vals - med_raw))) + 1e-6
+    tol = max(3.5 * mad_raw, 0.55 * max(med_raw, 1.0))
+    keep_mask = np.abs(length_vals - med_raw) <= tol
+    if np.any(keep_mask):
+        kept_len, kept_w = length_vals[keep_mask], weights[keep_mask]
+    else:
+        kept_len, kept_w = length_vals, weights
+    base_len = _weighted_mean(kept_len, kept_w)
+    spread = (
+        (float(kept_len.max()) - float(kept_len.min())) / max(float(np.median(kept_len)), 1e-9)
+        if len(kept_len) >= 2 else 0.0
+    )
+    threshold = max(float(min_spread), 1e-3)
+    if len(kept_len) >= 4 and spread >= threshold:
+        # P(φ)=L|cosφ|+W|sinφ| 在 φ=90° 处为尖锐 V 形极小值；kept_len 已剔除离群帧，直接取极值更准确
+        p_min = float(kept_len.min())
+        p_max = float(kept_len.max())
+        if p_max > p_min * 1.05:
+            # 旋转长方体包络反解：P_max^2 = L^2 + W^2, P_min = W
+            l_est = float(np.sqrt(max(p_max * p_max - p_min * p_min, p_min * p_min)))
+            w_est = min(p_min, l_est)
+            # 防止极窄视角下 L/W 失真，约束在合理长宽比 [0.25, 1.0]
+            w_est = float(np.clip(w_est, 0.25 * l_est, l_est))
+            conf = float(np.clip(0.60 + spread, 0.65, 1.0))
+            return l_est, w_est, "cross_frame_projection_envelope", conf
+
+    if len(kept_len) >= 2 and spread >= threshold:
+        med_len = float(np.median(kept_len))
+        hi = kept_len >= med_len
+        lo = kept_len <= med_len
+        l_est = _weighted_mean(kept_len[hi], kept_w[hi])
+        w_est = min(_weighted_mean(kept_len[lo], kept_w[lo]), l_est)
+        conf = float(np.clip(0.55 + spread, 0.60, 0.95))
+        return l_est, w_est, "cross_frame_projection_range", conf
+
+    ratio = float(fallback_ratio) if np.isfinite(fallback_ratio) and fallback_ratio > 0 else 0.85
+    return base_len, base_len * ratio, "adaptive_single_view_shape_prior", 0.0
 
 
 def _consolidate_geometry(pool: List[FrameOutput], cfg: Stage1Config) -> Dict[str, float]:
     """把多帧鲁棒共识成单一晶体几何。
 
-    顺序：先按 MAD 剔除离群帧并做质量加权，合并观测到的 length/body/pyramid；
-    深度方向 width 优先用「跨帧投影宽度范围」约束——多视角拍摄时，投影宽度的
-    上/下分位观测分别约束 L/W；否则回退每帧形状先验的比例（W = L × 比例，
-    保证 V=L×W×(Hb+Hp/3) 内部一致，而不是四个参数各自独立平均后比例失真）。
+    顺序：先按 MAD 剔除离群帧并做质量加权，合并观测到的 body/pyramid；
+    深度方向 (L, W) 优先用「跨帧旋转投影包络」反解；否则回退每帧形状先验比例。
     """
     weights_all = np.array([_frame_weight(f) for f in pool], dtype=np.float64)
 
@@ -398,37 +457,19 @@ def _consolidate_geometry(pool: List[FrameOutput], cfg: Stage1Config) -> Dict[st
         kept, kept_w = _robust_values(vals, weights_all)
         return _weighted_mean(kept, kept_w)
 
-    length = robust("length_px")
     body = robust("body_height_px")
     pyramid = robust("pyramid_height_px")
-
-    # 跨帧投影宽度约束：多视角下 length_px 的观测范围同时编码 L 与 W。
     length_vals = np.array(
         [f.wireframe.geometry_px["length_px"] for f in pool], dtype=np.float64
     )
-    kept_len, kept_len_w = _robust_values(length_vals, weights_all)
-    spread = (
-        (float(kept_len.max()) - float(kept_len.min())) / max(float(np.median(kept_len)), 1e-9)
-        if len(kept_len) >= 2 else 0.0
+    fallback_ratio = robust("depth_ratio_estimate")
+    length, width, depth_source, env_conf = _estimate_cross_frame_length_width(
+        length_vals,
+        weights_all,
+        fallback_ratio,
+        cfg.cross_frame_depth_min_spread,
     )
-    threshold = max(float(cfg.cross_frame_depth_min_spread), 1e-3)
-    use_cross_frame = len(kept_len) >= 2 and spread >= threshold
-    if use_cross_frame:
-        # 投影宽度上分位 ≈ 正对视图（L），下分位 ≈ 侧向视图（W）。
-        med_len = float(np.median(kept_len))
-        hi = kept_len >= med_len
-        lo = kept_len <= med_len
-        length = _weighted_mean(kept_len[hi], kept_len_w[hi])
-        width = _weighted_mean(kept_len[lo], kept_len_w[lo])
-        width = min(width, length)  # 防御：退化解
-        depth_source = "cross_frame_projection_range"
-        confidence = float(np.clip(0.55 + spread, 0.6, 1.0))
-    else:
-        # 回退形状先验：比例来自每帧自适应先验，W = L × 比例（一致性修正）。
-        ratio = robust("depth_ratio_estimate")
-        width = length * ratio
-        depth_source = "adaptive_single_view_shape_prior"
-        confidence = robust("shape_prior_confidence")
+    confidence = env_conf if depth_source != "adaptive_single_view_shape_prior" else robust("shape_prior_confidence")
 
     return {
         "length_px": length, "width_px": width,
@@ -440,8 +481,11 @@ def _consolidate_geometry(pool: List[FrameOutput], cfg: Stage1Config) -> Dict[st
     }
 
 
-def _consolidate_candidate_records(records: list[Dict[str, object]]) -> Dict[str, float]:
-    """把同一候选算法在多帧上的几何摘要做鲁棒聚合。"""
+def _consolidate_candidate_records(
+    records: list[Dict[str, object]],
+    cross_frame_min_spread: float = 0.15,
+) -> Dict[str, float]:
+    """把同一候选算法在多帧上的几何摘要做鲁棒聚合（与主聚合共用跨帧包络逻辑）。"""
     if not records:
         raise ValueError("候选记录为空，无法聚合几何")
     weights_all = np.asarray([
@@ -450,6 +494,7 @@ def _consolidate_candidate_records(records: list[Dict[str, object]]) -> Dict[str
         * max(float(record.get("score", 0.0)), 0.1)
         for record in records
     ], dtype=np.float64)
+
     def robust(key: str) -> float:
         values = np.asarray([
             float(dict(record.get("geometry_px", {})).get(key, 0.0))
@@ -458,12 +503,16 @@ def _consolidate_candidate_records(records: list[Dict[str, object]]) -> Dict[str
         kept, kept_w = _robust_values(values, weights_all)
         return _weighted_mean(kept, kept_w)
 
-    # W 由 L × 深度比例推导，避免候选几何内部比例失真（与主聚合一致）。
-    length = robust("length_px")
     body = robust("body_height_px")
     pyramid = robust("pyramid_height_px")
+    length_vals = np.asarray([
+        float(dict(record.get("geometry_px", {})).get("length_px", 0.0))
+        for record in records
+    ], dtype=np.float64)
     ratio = robust("depth_ratio_estimate")
-    width = length * ratio
+    length, width, _depth_source, _conf = _estimate_cross_frame_length_width(
+        length_vals, weights_all, ratio, cross_frame_min_spread,
+    )
     return {
         "length_px": length,
         "width_px": width,
@@ -725,7 +774,10 @@ def finalize_stage1(cfg: Stage1Config, layout: OutputLayout,
     # 纯 float geometry_params_px；作为顶层字段供 UI 与诊断使用。
     geometry_payload = {
         "units": "pixel",
-        "geometry_params_px": {k: v for k, v in geometry_px.items() if k not in ("volume_px3", "depth_source")},
+        "geometry_params_px": {
+            k: v for k, v in geometry_px.items()
+            if k not in ("volume_px3", "depth_source", "volume_uncertainty_pct")
+        },
         "volume_px3": geometry_px["volume_px3"],
         "selected_candidate": "per_frame_ensemble",
         "candidate_geometries": candidate_options,

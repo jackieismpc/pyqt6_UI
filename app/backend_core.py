@@ -156,7 +156,24 @@ class BackendCore:
             except OSError:
                 logger.warning("临时结果目录清理失败: %s", path, exc_info=True)
 
+    def update_camera_config(self, camera_config: CameraConfig) -> None:
+        """运行时更新相机配置（免重启切换单/双目、外参或尺度锚点）。"""
+        self._camera_config = camera_config
+        self._camera_params = None
+
+    @property
+    def camera_config(self) -> CameraConfig:
+        return self._camera_config
+
     def _build_image_paths(self, base_dir: Path, name: str) -> dict:
+        stereo_path = None
+        for suffix in ("_left", "_right"):
+            if name.endswith(suffix):
+                prefix = name[: -len(suffix)]
+                cand = base_dir / "debug" / f"{prefix}_stereo.png"
+                if cand.exists():
+                    stereo_path = cand
+                    break
         candidates = {
             "raw": base_dir / "inputs" / f"{name}.png",
             "enhanced": base_dir / "enhanced" / f"{name}_enhanced.png",
@@ -164,9 +181,10 @@ class BackendCore:
             "mask": base_dir / "masks" / f"{name}_mask.png",
             "overlay": base_dir / "overlays" / f"{name}_overlay.png",
             "contour": base_dir / "contours" / f"{name}_wireframe.png",
+            "stereo": stereo_path,
         }
         return {
-            key: (str(path) if path.exists() else None)
+            key: (str(path) if path is not None and path.exists() else None)
             for key, path in candidates.items()
         }
 
@@ -227,6 +245,7 @@ class BackendCore:
             geometry_preview=str(preview_path) if preview_path.exists() else None,
             frames=frames,
             processing_image_size=processing_image_size,
+            output_dir=str(base_dir),
         )
 
     def run(
@@ -296,6 +315,61 @@ class BackendCore:
         )
         if metric:
             result.metric = metric
+        return result
+
+    def run_stereo(
+        self,
+        left_path: str,
+        right_path: str,
+        input_type: str,
+        options: Optional[dict] = None,
+        progress_callback=None,
+        should_cancel=None,
+    ) -> Stage1Result:
+        """执行离线双目批处理推理（左右图片目录或左右视频）。"""
+        if not left_path or not right_path:
+            raise ValueError("双目离线推理需要同时提供左、右相机输入路径。")
+        _ensure_backend_importable()
+        from crystalvol.calibration import (  # noqa: WPS433
+            apply_growth_constraints,
+            apply_scale_anchor_correction,
+        )
+        from crystalvol.config import Stage1Config  # noqa: WPS433
+        from crystalvol.stereo import run_stereo_batch  # noqa: WPS433
+
+        options = options or {}
+        self._cleanup_temporary_outputs()
+        output_dir = self._make_output_dir(bool(options.get("save")), "crystalvol_stereo_")
+        base_cfg = Stage1Config(
+            input_path=str(left_path),
+            output_dir=output_dir,
+            clean_output=True,
+        )
+        if input_type == "video" and "num_frames" in options:
+            base_cfg.num_frames = int(options["num_frames"])
+        if options.get("device"):
+            base_cfg.device = str(options["device"])
+
+        summary = run_stereo_batch(
+            str(left_path),
+            str(right_path),
+            self._camera_config.stereo_parameter_path,
+            output_dir=output_dir,
+            base_cfg=base_cfg,
+            clean_output=True,
+            progress_callback=progress_callback,
+            should_cancel=should_cancel,
+        )
+        result = self._load_result_dir(Path(summary["output_dir"]), data=summary)
+        metric = summary.get("metric")
+        if isinstance(metric, dict) and metric.get("volume") is not None:
+            if self._camera_config.scale_anchor_value is not None:
+                metric = apply_scale_anchor_correction(
+                    metric,
+                    self._camera_config.scale_anchor_edge,
+                    self._camera_config.scale_anchor_value,
+                )
+            result.metric = apply_growth_constraints(metric)
         return result
 
     def load_first_input_frame(
@@ -388,7 +462,22 @@ class BackendCore:
         self._camera_params = None
         self._realtime_pair_mode = len(ids) >= 2
         camera_calibrations = {}
+        stereo_parameters = None
         if len(ids) >= 2:
+            # 优先加载完整双目标定参数（含 R/T），用于真正的双目 3D 三角化与反投影重建
+            try:
+                from crystalvol.camera_parameters import load_stereo_parameters  # noqa: WPS433
+
+                stereo_parameters = load_stereo_parameters(self._camera_config.stereo_parameter_path)
+                self._camera_params = stereo_parameters.left
+                logger.info(
+                    "实时双相机模式已加载双目标定参数：%s（基线 %.1f mm，夹角 %.1f°）",
+                    stereo_parameters.source_path,
+                    stereo_parameters.baseline_m * 1000.0,
+                    stereo_parameters.convergence_angle_deg,
+                )
+            except Exception as exc:
+                logger.info("未加载到双目标定 R/T（%s），将退回左右内参独立去畸变模式", exc)
             left_path, right_path = self._dual_parameter_paths()
             for camera_id, path in ((ids[0], left_path), (ids[1], right_path)):
                 if path:
@@ -396,7 +485,7 @@ class BackendCore:
                         camera_calibrations[camera_id] = self._load_backend_camera_parameters(path)
                     except Exception as exc:
                         logger.warning("双相机 %s 内参加载失败，将跳过去畸变：%s", camera_id, exc)
-            if ids[0] in camera_calibrations:
+            if self._camera_params is None and ids[0] in camera_calibrations:
                 self._camera_params = camera_calibrations[ids[0]]
         elif self._camera_config.parameter_path:
             try:
@@ -411,7 +500,7 @@ class BackendCore:
             input_path="realtime://camera",
             output_dir=output_dir,
             clean_output=True,
-            # 双相机由 camera_calibrations 按 camera_id 分发；避免把左内参误用于右图。
+            # 双相机由 camera_calibrations / stereo_parameters 分发；避免把左内参误用于右图。
             camera_parameters=(self._camera_config.parameter_path if not self._realtime_pair_mode else None),
             undistort=True,
         )
@@ -420,6 +509,7 @@ class BackendCore:
             cfg=session_config,
             clean=True,
             camera_calibrations=camera_calibrations,
+            stereo_parameters=stereo_parameters,
         )
         self._realtime_previous_length_cm = None
 
@@ -448,11 +538,35 @@ class BackendCore:
 
     def _result_from_realtime_summary(self, summary: dict) -> Stage1Result:
         result = self._load_result_dir(Path(summary["output_dir"]), data=summary)
-        metric = self._compute_metric(
-            result.aggregate_geometry,
-            previous_length_cm=self._realtime_previous_length_cm,
-            image_size=result.processing_image_size,
+        # 双目 3D 模式下 session 已直接产出公制体积（scale_info.method == "stereo_3d"）；
+        # 保留该公制结果并叠加可选尺度锚点与实时生长约束，不再被单目针孔覆盖。
+        existing_metric = summary.get("metric")
+        is_stereo_metric = (
+            isinstance(existing_metric, dict)
+            and isinstance(existing_metric.get("scale_info"), dict)
+            and existing_metric["scale_info"].get("method") == "stereo_3d"
         )
+        if is_stereo_metric:
+            _ensure_backend_importable()
+            from crystalvol.calibration import (  # noqa: WPS433
+                apply_growth_constraints,
+                apply_scale_anchor_correction,
+            )
+
+            metric = dict(existing_metric)
+            if self._camera_config.scale_anchor_value is not None:
+                metric = apply_scale_anchor_correction(
+                    metric,
+                    self._camera_config.scale_anchor_edge,
+                    self._camera_config.scale_anchor_value,
+                )
+            metric = apply_growth_constraints(metric, self._realtime_previous_length_cm)
+        else:
+            metric = self._compute_metric(
+                result.aggregate_geometry,
+                previous_length_cm=self._realtime_previous_length_cm,
+                image_size=result.processing_image_size,
+            )
         if metric:
             result.metric = metric
             constraints = metric.get("physical_constraints", {})

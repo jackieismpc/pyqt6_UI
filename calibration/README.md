@@ -55,7 +55,8 @@ uv run python -m calibration capture `
 ```
 
 硬件触发采集时将 `--trigger software` 改为 `--trigger hardware`；程序不会再发送
-`TriggerSoftware`，而是等待 Line 0 外部脉冲后取帧。
+`TriggerSoftware`，而是等待 Line 0 外部脉冲后取帧。如果本机 MVS SDK 安装在自定义目录，
+可追加 `--mvs-sdk-path <SDK目录>` 或设置环境变量 `CRYSTAL_MVS_SDK_PATH`。
 
 ## 1. 生成标定板
 

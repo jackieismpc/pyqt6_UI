@@ -155,10 +155,22 @@ def clear_deep_detector_cache() -> None:
 
 
 def canny_edge_map(image_bgr: np.ndarray, cfg: EdgeConfig) -> np.ndarray:
-    """传统 Canny 边缘（uint8 0/255）。输入应为已增强图。"""
+    """传统 Canny 边缘（uint8 0/255）。按图像对比度在配置阈值附近自适应微调。"""
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-    return cv2.Canny(blurred, int(cfg.canny_low), int(cfg.canny_high))
+    base_low = float(cfg.canny_low)
+    base_high = float(cfg.canny_high)
+    median = float(np.median(blurred))
+    if median > 1.0:
+        auto_low = max(12.0, 0.45 * median)
+        auto_high = min(220.0, max(auto_low * 2.2, 1.15 * median))
+        # 以配置阈值为锚点温和融合自适应阈值，兼顾低对比弱棱线与高亮噪声图
+        low = int(round(0.65 * base_low + 0.35 * auto_low))
+        high = int(round(0.65 * base_high + 0.35 * auto_high))
+    else:
+        low, high = int(base_low), int(base_high)
+    high = max(high, low + 10)
+    return cv2.Canny(blurred, low, high)
 
 
 def lsd_segments(image_bgr: np.ndarray) -> np.ndarray:

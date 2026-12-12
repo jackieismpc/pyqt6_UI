@@ -14,7 +14,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .platform_utils import ensure_mvs_importable
+from .platform_utils import ensure_mvs_importable, mvs_sdk_status
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +44,12 @@ class MVSFrame:
 
 def _mvs_imports() -> dict[str, Any]:
     if not ensure_mvs_importable():
-        raise RuntimeError("未找到可用的海康 MVS SDK，请安装 MVS 并重启程序。")
+        status = mvs_sdk_status()
+        detail = f"（{status.error}）" if status.error else ""
+        raise RuntimeError(
+            f"未找到可用的海康 MVS SDK{detail}。请在「SDK 设置」中指定本地 MVS SDK 目录，"
+            "或设置环境变量 CRYSTAL_MVS_SDK_PATH。"
+        )
     from MvCameraControl_class import (  # type: ignore[import-untyped]
         MV_ACCESS_Exclusive,
         MV_CC_DEVICE_INFO,
@@ -52,6 +57,7 @@ def _mvs_imports() -> dict[str, Any]:
         MV_FRAME_OUT_INFO_EX,
         MV_GIGE_DEVICE,
         MV_USB_DEVICE,
+        MVCC_FLOATVALUE,
         MVCC_INTVALUE,
         MvCamera,
     )
@@ -65,6 +71,7 @@ def _mvs_imports() -> dict[str, Any]:
         "MV_FRAME_OUT_INFO_EX": MV_FRAME_OUT_INFO_EX,
         "MV_GIGE_DEVICE": MV_GIGE_DEVICE,
         "MV_USB_DEVICE": MV_USB_DEVICE,
+        "MVCC_FLOATVALUE": MVCC_FLOATVALUE,
         "MVCC_INTVALUE": MVCC_INTVALUE,
         "POINTER": POINTER,
         "byref": byref,
@@ -280,6 +287,63 @@ class HikRobotCamera:
         if gain is not None:
             self._set_optional_enum("GainAuto", "Off")
             self._set_optional_float("Gain", gain)
+
+    # ---- 面向二次开发的通用 GenICam 节点读写接口 ----
+
+    def get_float(self, key: str) -> float:
+        """读取相机浮点型 GenICam 节点（如 ExposureTime、Gain、AcquisitionFrameRate）。"""
+        camera = self._require_open()
+        info = self._api["MVCC_FLOATVALUE"]()
+        ret = camera.MV_CC_GetFloatValue(key, info)
+        if ret != 0:
+            raise RuntimeError(f"读取 {key} 失败: 0x{int(ret):x}")
+        return float(info.fCurValue)
+
+    def set_float(self, key: str, value: float) -> None:
+        """设置相机浮点型 GenICam 节点。"""
+        ret = self._require_open().MV_CC_SetFloatValue(key, float(value))
+        if ret != 0:
+            raise RuntimeError(f"设置 {key}={value} 失败: 0x{int(ret):x}")
+
+    def get_int(self, key: str) -> int:
+        """读取相机整型 GenICam 节点（如 Width、Height、OffsetX、OffsetY、PayloadSize）。"""
+        camera = self._require_open()
+        info = self._api["MVCC_INTVALUE"]()
+        ret = camera.MV_CC_GetIntValue(key, info)
+        if ret != 0:
+            raise RuntimeError(f"读取 {key} 失败: 0x{int(ret):x}")
+        return int(info.nCurValue)
+
+    def set_int(self, key: str, value: int) -> None:
+        """设置相机整型 GenICam 节点。"""
+        camera = self._require_open()
+        method = getattr(camera, "MV_CC_SetIntValueEx", None) or camera.MV_CC_SetIntValue
+        ret = method(key, int(value))
+        if ret != 0:
+            raise RuntimeError(f"设置 {key}={value} 失败: 0x{int(ret):x}")
+
+    def set_enum(self, key: str, value: str) -> None:
+        """设置相机枚举型 GenICam 节点（如 PixelFormat、BalanceWhiteAuto、TriggerSource）。"""
+        self._set_enum(key, value)
+
+    def get_camera_summary(self) -> dict[str, Any]:
+        """读取当前已打开相机的关键成像参数摘要，便于二开调试与标定核验。"""
+        summary: dict[str, Any] = {
+            "device_id": self.device_id,
+            "serial_number": self.serial_number,
+            "model_name": self.model_name,
+        }
+        for key in ("Width", "Height", "OffsetX", "OffsetY"):
+            try:
+                summary[key.lower()] = self.get_int(key)
+            except Exception:
+                pass
+        for key in ("ExposureTime", "Gain", "AcquisitionFrameRate"):
+            try:
+                summary[key.lower()] = self.get_float(key)
+            except Exception:
+                pass
+        return summary
 
     def start_grabbing(self) -> None:
         camera = self._require_open()

@@ -182,6 +182,7 @@ def build_parser() -> argparse.ArgumentParser:
     capture.add_argument("--trigger", choices=["software", "hardware"], default="software", help="触发方式。")
     capture.add_argument("--interval-ms", type=int, default=300, help="两组之间的间隔，默认 300 ms。")
     capture.add_argument("--timeout-ms", type=int, default=3000, help="等待一帧的超时时间，默认 3000 ms。")
+    capture.add_argument("--mvs-sdk-path", default=None, help="可选显式指定海康 MVS SDK 目录（跨机器部署时使用）。")
 
     install = sub.add_parser("install-default", help="显式更新后端内置默认相机参数。")
     install.add_argument("--parameters", required=True, help="要安装的统一相机参数 JSON。")
@@ -331,6 +332,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "capture":
+        if args.mvs_sdk_path:
+            from app.sdk_config import set_runtime_mvs_sdk_path
+
+            set_runtime_mvs_sdk_path(args.mvs_sdk_path)
         camera_ids = [args.camera_id]
         output_dirs = [args.output]
         if args.right_camera_id:

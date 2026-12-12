@@ -22,25 +22,37 @@ from typing import Dict, List, Optional
 import numpy as np
 
 from .config import Stage1Config
-from .camera_parameters import CameraParameters, load_camera_calibration
-from .io import InputFrame, OutputLayout, _resize_max_side
+from .camera_parameters import CameraParameters, StereoParameters, load_camera_calibration
+from .io import InputFrame, OutputLayout, _imwrite, _resize_max_side
 from .logging_utils import log, section, warn
 from .segmentation import CrystalSegmenter
 from .stage1 import (
     FrameOutput,
     _process_frame,
+    _release_frame_buffers,
+    _shift_wireframe,
     build_segmenter,
     finalize_stage1,
     write_frame_products,
 )
+from .stereo import (
+    StereoGeometry,
+    StereoPairResult,
+    build_stereo_geometry,
+    consolidate_stereo_pairs,
+    prepare_stereo_pair,
+    reconstruct_stereo_pair,
+    render_stereo_diagnostic,
+)
 
 
 class Stage1Session:
-    """一个晶体的增量多视角会话。"""
+    """一个晶体的增量多视角会话（支持单目多拍及双目 3D 立体联合估计）。"""
 
     def __init__(self, output_dir: str, cfg: Optional[Stage1Config] = None,
                  clean: bool = True,
-                 camera_calibrations: Optional[Dict[str, CameraParameters]] = None) -> None:
+                 camera_calibrations: Optional[Dict[str, CameraParameters]] = None,
+                 stereo_parameters: Optional[StereoParameters] = None) -> None:
         self.cfg: Stage1Config = cfg or Stage1Config(
             input_path="realtime://camera", output_dir=output_dir, device="auto",
         )
@@ -52,12 +64,21 @@ class Stage1Session:
         self.frame_outputs: List[FrameOutput] = []
         self.calibration: Optional[CameraParameters] = None
         self.camera_calibrations: Dict[str, CameraParameters] = dict(camera_calibrations or {})
-        if self.cfg.undistort:
+        self.stereo_parameters: Optional[StereoParameters] = stereo_parameters
+        self._stereo_geometry: Optional[StereoGeometry] = None
+        self.stereo_pair_results: List[StereoPairResult] = []
+        if self.cfg.undistort and self.stereo_parameters is None:
             try:
                 self.calibration = load_camera_calibration(self.cfg.camera_parameters)
                 log(f"实时会话启用相机去畸变：{self.calibration.source_path}")
             except Exception as exc:  # noqa: BLE001
                 warn(f"实时会话相机参数加载失败，跳过去畸变：{exc}")
+        elif self.stereo_parameters is not None:
+            log(
+                f"实时会话启用双目 3D 重建：{self.stereo_parameters.source_path} "
+                f"(基线={self.stereo_parameters.baseline_m * 1000:.1f}mm, "
+                f"夹角={self.stereo_parameters.convergence_angle_deg:.1f}°)"
+            )
         self.previous_roi = None
         self.previous_rois: Dict[str, object] = {}
         self._total_count = 0
@@ -78,7 +99,10 @@ class Stage1Session:
         image_bgr: np.ndarray,
         frame_name: str,
         camera_id: str = "default",
-    ) -> None:
+        *,
+        skip_undistort: bool = False,
+        return_full_mask: bool = False,
+    ) -> tuple[FrameOutput, Optional[np.ndarray]]:
         if image_bgr is None or getattr(image_bgr, "size", 0) == 0:
             raise ValueError("传入的图像为空，无法加入会话。")
 
@@ -91,7 +115,7 @@ class Stage1Session:
             index=index,
             camera_id=str(camera_id or "default"),
         )
-        calibration = self.camera_calibrations.get(frame.camera_id, self.calibration)
+        calibration = None if skip_undistort else self.camera_calibrations.get(frame.camera_id, self.calibration)
         previous_roi = self.previous_rois.get(frame.camera_id)
         out = _process_frame(
             frame,
@@ -100,8 +124,13 @@ class Stage1Session:
             previous_roi=previous_roi,
             calibration=calibration,
         )
+        full_mask = None
+        if return_full_mask and out.mask is not None:
+            h, w = image.shape[:2]
+            full_mask = np.zeros((h, w), dtype=np.uint8)
+            x1, y1, x2, y2 = out.roi.bbox
+            full_mask[y1:y2, x1:x2] = out.mask
         write_frame_products(self.layout, out)
-        from .stage1 import _release_frame_buffers
         _release_frame_buffers(out)
         self.frame_outputs.append(out)
         self.previous_rois[frame.camera_id] = out.roi
@@ -112,9 +141,20 @@ class Stage1Session:
             # 历史产物文件保留在 data/results 供追溯，但只保留最近窗口参与
             # 联合拟合，防止实时会话的 CPU/元数据成本无限增长。
             del self.frame_outputs[:-max_frames]
+        return out, full_mask
 
     def _finalize(self) -> Dict[str, object]:
+        import json
+
         summary = finalize_stage1(self.cfg, self.layout, self.frame_outputs)
+        if self.stereo_pair_results:
+            stereo_metric = consolidate_stereo_pairs(self.stereo_pair_results)
+            if stereo_metric:
+                summary["metric"] = stereo_metric
+                summary["stereo_metrics"] = stereo_metric.get("stereo_metrics", {})
+        self.layout.result_json().write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
         log(f"实时增量：已并入第 {self._total_count} 张图像，"
             f"当前双视图组数={self._pair_count}，"
             f"volume_px3={summary['geometry_px']['volume_px3']:.3e}")
@@ -147,9 +187,49 @@ class Stage1Session:
         left_camera_id: str = "left",
         right_camera_id: str = "right",
     ) -> Dict[str, object]:
-        """把一次双相机触发得到的左右图像作为一个双视图组加入。"""
+        """把一次双相机触发得到的左右图像作为一个双视图组加入。
+
+        若会话已加载双目标定参数（StereoParameters），自动执行极线校正/去畸变、
+        三角化测距与双视角 3D 参数化模型联合优化，直接输出真实公制体积。
+        """
         pair_index = self._pair_count + 1
         prefix = pair_name or f"pair_{pair_index:04d}"
+
+        if self.stereo_parameters is not None:
+            import cv2
+
+            l_img = _resize_max_side(left_bgr, self.cfg.max_input_side)
+            r_img = _resize_max_side(right_bgr, self.cfg.max_input_side)
+            h, w = l_img.shape[:2]
+            if r_img.shape[:2] != (h, w):
+                r_img = cv2.resize(r_img, (w, h), interpolation=cv2.INTER_AREA)
+            if self._stereo_geometry is None or self._stereo_geometry.image_size != (w, h):
+                self._stereo_geometry = build_stereo_geometry(self.stereo_parameters, (w, h))
+            l_prep, r_prep = prepare_stereo_pair(l_img, r_img, self._stereo_geometry)
+            out_l, mask_l = self._append_frame(
+                l_prep, f"{prefix}_left", camera_id=left_camera_id,
+                skip_undistort=True, return_full_mask=True,
+            )
+            out_r, mask_r = self._append_frame(
+                r_prep, f"{prefix}_right", camera_id=right_camera_id,
+                skip_undistort=True, return_full_mask=True,
+            )
+            wf_l_full = _shift_wireframe(out_l.wireframe, out_l.roi.bbox[0], out_l.roi.bbox[1])
+            wf_r_full = _shift_wireframe(out_r.wireframe, out_r.roi.bbox[0], out_r.roi.bbox[1])
+            pr = reconstruct_stereo_pair(
+                wf_l_full, wf_r_full, self._stereo_geometry,
+                left_mask_full=mask_l, right_mask_full=mask_r,
+                pair_name=prefix,
+            )
+            self.stereo_pair_results.append(pr)
+            max_pairs = max(int(self.cfg.max_session_frames) // 2, 1)
+            if len(self.stereo_pair_results) > max_pairs:
+                del self.stereo_pair_results[:-max_pairs]
+            diag = render_stereo_diagnostic(l_prep, r_prep, pr)
+            _imwrite(str(self.layout.debug(prefix, "stereo")), diag)
+            self._pair_count += 1
+            return self._finalize()
+
         self._append_frame(left_bgr, f"{prefix}_left", camera_id=left_camera_id)
         try:
             self._append_frame(right_bgr, f"{prefix}_right", camera_id=right_camera_id)
@@ -162,6 +242,7 @@ class Stage1Session:
     def reset(self, clean: bool = True) -> None:
         """清空累积帧（开始对一个新晶体建模）；分割器常驻不重建。"""
         self.frame_outputs.clear()
+        self.stereo_pair_results.clear()
         self._total_count = 0
         self._pair_count = 0
         self.previous_roi = None
@@ -171,6 +252,8 @@ class Stage1Session:
     def close(self) -> None:
         """结束会话并释放分割模型和历史元数据。"""
         self.frame_outputs.clear()
+        self.stereo_pair_results.clear()
+        self._stereo_geometry = None
         self.previous_roi = None
         self.previous_rois.clear()
         self._pair_count = 0

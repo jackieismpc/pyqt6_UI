@@ -9,12 +9,13 @@
 - `crystalvol/edges.py`：Canny、LSD、PiDiNet/HED 和自动择优；缺少深度权重时回退 Canny；
 - `crystalvol/segmentation.py`：可选 YOLO-World/SAM2 分割；
 - `crystalvol/silhouette.py`：边缘/分割掩膜转晶体剪影，抑制高光、黑条和台面倒影；
-- `crystalvol/wireframe.py`：剪影宽度剖面拟合“长方体 + 四棱锥”；
-- `crystalvol/stage1.py`：单帧处理、跨帧共识、可视化和 JSON 输出；
+- `crystalvol/wireframe.py`：倾角（Roll）主轴校正 + 分段线性宽度剖面拟合“长方体 + 四棱锥”；
+- `crystalvol/stage1.py`：单帧处理、跨帧旋转包络共识、可视化和 JSON 输出；
+- `crystalvol/stereo.py`：双目 3D 重建引擎（平行极线校正 / 大夹角投影自适应、三角化测距、双视角 3D 参数化模型联合优化与公制聚合）；
 - `crystalvol/stage2.py` / `metric.py`：尺度锚点和相机外参公制换算；
-- `crystalvol/camera_parameters.py`：统一 JSON schema、加载优先级、外参选择和针孔换算；
+- `crystalvol/camera_parameters.py`：统一单目与双目 JSON schema、加载优先级、外参选择和针孔换算；
 - `crystalvol/physical_constraints.py`：1–70 cm 长度及实时生长质量控制；
-- `crystalvol/session.py`：实时多拍增量会话。
+- `crystalvol/session.py`：实时单目/双目多拍增量会话。
 
 ## 后端命令
 
@@ -103,7 +104,16 @@ uv run python backend/run.py full <输入> \
   --stage2-output-dir data/results/stage2
 ```
 
-完整选项使用 `uv run python backend/run.py stage1 -h`、`stage2 -h`、`full -h` 查看。CLI 失败时返回状态码 2，并给出可操作的错误摘要。
+### 双目 3D 批处理
+
+```bash
+uv run python backend/run.py stereo data/stereo/left data/stereo/right \
+  --stereo-parameters params/stereo_camera_parameters.json \
+  --output-dir data/results/stereo \
+  --clean-output
+```
+
+完整选项使用 `uv run python backend/run.py stage1 -h`、`stage2 -h`、`full -h`、`stereo -h` 查看。CLI 失败时返回状态码 2，并给出可操作的错误摘要。
 
 ## 关键参数
 

@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
     QLabel,
+    QProgressBar,
     QPushButton,
     QSpinBox,
     QWidget,
@@ -41,6 +42,14 @@ class ControlBar(QWidget):
     # 首帧预选：打开/关闭人工锚定区域
     preselectionRequested = pyqtSignal()
     preselectionCleared = pyqtSignal()
+    # 取消当前批处理推理
+    cancelRunRequested = pyqtSignal()
+    # 免重启重新打开相机配置（切换单/双目、外参、尺度锚点）
+    cameraConfigRequested = pyqtSignal()
+    # 实时模式在线调节相机曝光/增益
+    cameraParamsRequested = pyqtSignal()
+    # 工业相机 SDK 路径设置
+    sdkSettingsRequested = pyqtSignal()
 
     def __init__(self, cameras: list[CameraDevice] | None = None, parent=None):
         super().__init__(parent)
@@ -107,16 +116,37 @@ class ControlBar(QWidget):
         self.save_check.setToolTip("勾选后，本次推理产物保存到 data/results/<日期-时间>/ 留档；默认不保存")
         layout.addWidget(self.save_check)
 
-        # 主运行按钮
+        # 主运行按钮 + 批处理进度条与取消按钮
         self.btn_run = QPushButton("选择并运行")
         self.btn_run.setObjectName("primaryButton")
         layout.addWidget(self.btn_run)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setFixedWidth(110)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setVisible(False)
+        layout.addWidget(self.progress_bar)
+
+        self.btn_cancel = QPushButton("取消")
+        self.btn_cancel.setToolTip("中断当前正在执行的推理任务")
+        self.btn_cancel.setVisible(False)
+        layout.addWidget(self.btn_cancel)
 
         # 生长预测按钮（默认隐藏，有结果时显示）
         self.btn_growth = QPushButton("生长预测")
         self.btn_growth.setToolTip("基于当前晶体模型预测未来 1-6 个月的长势")
         self.btn_growth.setVisible(False)
         layout.addWidget(self.btn_growth)
+
+        # 相机模式与参数配置按钮（免重启切换单目/双目、外参或尺度锚点）
+        self.btn_camera_config = QPushButton("单目 · 配置")
+        self.btn_camera_config.setToolTip("随时切换单目/双目模式、外参组或尺度锚点（无需重启）")
+        layout.addWidget(self.btn_camera_config)
+
+        # SDK 路径设置按钮（随时可配置/切换本机 MVS SDK 并重新扫描相机）
+        self.btn_sdk_settings = QPushButton("SDK 设置")
+        self.btn_sdk_settings.setToolTip("配置海康 MVS SDK 本地路径并刷新工业相机列表")
+        layout.addWidget(self.btn_sdk_settings)
 
         # ---- 实时专用控件（默认隐藏，实时会话激活时显示）----
         self.cam_label = QLabel("相机A")
@@ -151,12 +181,14 @@ class ControlBar(QWidget):
         self.shots_spin.setToolTip("计划拍摄多少张（可随时结束）")
         self.btn_capture = QPushButton("拍摄")
         self.btn_capture.setObjectName("primaryButton")
+        self.btn_camera_params = QPushButton("相机参数")
+        self.btn_camera_params.setToolTip("在线调节海康 MVS 相机曝光时间与增益（实时生效）")
         self.shot_counter = QLabel("已拍 0/5")
         self.shot_counter.setObjectName("panelSecondary")
         self.btn_stop_realtime = QPushButton("结束实时")
         for w in (self.cam_label, self.cam_combo, self.cam_b_label, self.cam_b_combo,
                   self.trigger_label, self.trigger_combo, self.shots_label, self.shots_spin,
-                  self.btn_capture, self.shot_counter, self.btn_stop_realtime):
+                  self.btn_capture, self.btn_camera_params, self.shot_counter, self.btn_stop_realtime):
             layout.addWidget(w)
 
         layout.addStretch(1)
@@ -171,11 +203,16 @@ class ControlBar(QWidget):
         self.btn_image.toggled.connect(self._on_type_toggled)
         self.btn_realtime.toggled.connect(self._on_type_toggled)
         self.btn_run.clicked.connect(self._on_run_clicked)
+        self.btn_cancel.clicked.connect(self.cancelRunRequested.emit)
         self.btn_preselect.toggled.connect(self._on_preselection_toggled)
         self.btn_capture.clicked.connect(self.captureRequested.emit)
+        self.btn_camera_params.clicked.connect(self.cameraParamsRequested.emit)
         self.btn_stop_realtime.clicked.connect(self.stopRealtimeRequested.emit)
         self.btn_growth.clicked.connect(self.growthRequested.emit)
+        self.btn_camera_config.clicked.connect(self.cameraConfigRequested.emit)
+        self.btn_sdk_settings.clicked.connect(self.sdkSettingsRequested.emit)
 
+        self._camera_mode = "monocular"
         # 初始可见性
         self._populate_cameras(cameras)
         self.set_realtime_active(False)
@@ -266,23 +303,52 @@ class ControlBar(QWidget):
         """更新右侧状态标签文本。"""
         self.status_label.setText(text)
 
+    def set_camera_mode(self, mode: str):
+        """按当前运行模式（monocular / stereo）同步顶部控件文字与可见性。"""
+        self._camera_mode = "stereo" if str(mode).lower() == "stereo" else "monocular"
+        is_stereo = self._camera_mode == "stereo"
+        self.btn_camera_config.setText("双目 3D · 配置" if is_stereo else "单目 · 配置")
+        self.btn_run.setText("选择双目并运行" if is_stereo else "选择并运行")
+        if not self.btn_stop_realtime.isVisible():
+            self.btn_preselect.setVisible(not is_stereo)
+
+    def set_busy_progress(self, active: bool, done: int = 0, total: int = 0):
+        """显示/更新或隐藏批处理进度条与取消按钮。"""
+        self.progress_bar.setVisible(active)
+        self.btn_cancel.setVisible(active)
+        self.btn_camera_config.setEnabled(not active)
+        self.btn_sdk_settings.setEnabled(not active)
+        if not active:
+            self.progress_bar.setRange(0, 1)
+            self.progress_bar.setValue(0)
+            return
+        if total > 0:
+            self.progress_bar.setRange(0, int(total))
+            self.progress_bar.setValue(min(int(done), int(total)))
+        else:
+            self.progress_bar.setRange(0, 0)  # 不确定总数的动画进度条
+
     def set_realtime_active(self, active: bool):
         """切换到实时拍摄模式布局：隐藏类型/运行/帧数，显示拍摄控件（反之亦然）。"""
         # 常规控件
         self.section_label.setVisible(not active)
         self.segmented.setVisible(not active)
         self.btn_run.setVisible(not active)
-        self.btn_preselect.setVisible(not active)
+        self.btn_preselect.setVisible((not active) and (self._camera_mode != "stereo"))
         self.save_check.setVisible(not active)
+        self.btn_camera_config.setEnabled(not active)
+        self.btn_sdk_settings.setEnabled(not active)
         if active:
             self.frame_label.setVisible(False)
             self.frame_spin.setVisible(False)
+            self.progress_bar.setVisible(False)
+            self.btn_cancel.setVisible(False)
         else:
             self._sync_frame_visibility()
         # 实时控件
         for w in (self.cam_label, self.cam_combo, self.cam_b_label, self.cam_b_combo,
                   self.trigger_label, self.trigger_combo, self.shots_label, self.shots_spin,
-                  self.btn_capture, self.shot_counter, self.btn_stop_realtime):
+                  self.btn_capture, self.btn_camera_params, self.shot_counter, self.btn_stop_realtime):
             w.setVisible(active)
 
     def set_shot_counter(self, done: int, total: int):
