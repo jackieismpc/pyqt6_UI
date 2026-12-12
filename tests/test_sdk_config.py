@@ -151,6 +151,20 @@ class SdkConfigTests(unittest.TestCase):
                 self.assertEqual(st.source, "auto_detect")
                 self.assertEqual(Path(st.resolved_root), auto_sdk.resolve())
 
+    def test_default_candidates_cover_major_macos_and_windows_paths(self) -> None:
+        from app.sdk_config import default_mvs_root_candidates
+
+        mac_paths = default_mvs_root_candidates("Darwin")
+        self.assertIn("/Library/MVS_SDK", mac_paths)
+        self.assertIn("/Library/MVS", mac_paths)
+        self.assertIn("/opt/MVS", mac_paths)
+
+        win_paths = default_mvs_root_candidates("Windows")
+        self.assertIn(r"C:\Program Files (x86)\MVS", win_paths)
+        self.assertIn(r"C:\Program Files\MVS", win_paths)
+        self.assertIn(r"D:\MVS", win_paths)
+        self.assertIn(r"E:\MVS", win_paths)
+
 
 if __name__ == "__main__":
     unittest.main()

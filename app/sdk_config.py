@@ -51,31 +51,103 @@ def mvs_library_filename(system: Optional[str] = None) -> str:
     return "libMvCameraControl.so"
 
 
-def default_mvs_root_candidates(system: Optional[str] = None) -> list[str]:
-    """返回当前操作系统常见的 MVS SDK 默认安装目录。"""
-    os_key = current_os_key(system)
-    if os_key == "darwin":
-        return [
-            "/Library/MVS_SDK",
-            "/Applications/MVS.app/Contents/Frameworks",
+def _discover_windows_registry_mvs_paths() -> list[str]:
+    """在 Windows 上查询注册表 Uninstall 项，自动发现 MVS 自定义安装目录。"""
+    if current_os_key() != "windows":
+        return []
+    found: list[str] = []
+    try:
+        import winreg  # type: ignore[import-not-found]
+
+        roots = [
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+            (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
         ]
-    if os_key == "windows":
-        return [
-            r"D:\MVS",
+        for hive, subkey_path in roots:
+            try:
+                with winreg.OpenKey(hive, subkey_path) as parent:
+                    count = winreg.QueryInfoKey(parent)[0]
+                    for idx in range(count):
+                        try:
+                            name = winreg.EnumKey(parent, idx)
+                            with winreg.OpenKey(parent, name) as item:
+                                display_name = ""
+                                install_loc = ""
+                                try:
+                                    display_name = str(winreg.QueryValueEx(item, "DisplayName")[0])
+                                except OSError:
+                                    pass
+                                try:
+                                    install_loc = str(winreg.QueryValueEx(item, "InstallLocation")[0]).strip()
+                                except OSError:
+                                    pass
+                                tag = f"{name} {display_name}".lower()
+                                if install_loc and ("mvs" in tag or "hikrobot" in tag or "mvtoolkit" in tag):
+                                    found.append(install_loc)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    except Exception:
+        logger.debug("Windows 注册表扫描 MVS 安装路径失败", exc_info=True)
+    return found
+
+
+def default_mvs_root_candidates(system: Optional[str] = None) -> list[str]:
+    """返回当前操作系统常见的 MVS SDK 默认安装目录（含项目内便携目录与 Windows 注册表发现）。"""
+    os_key = current_os_key(system)
+    home = str(Path.home())
+    portable = [
+        str(PROJECT_ROOT / "MVS"),
+        str(PROJECT_ROOT / "MVS_SDK"),
+        str(PROJECT_ROOT / "third_party" / "MVS"),
+    ]
+    if os_key == "darwin":
+        raw = [
+            "/Library/MVS_SDK",
+            "/Library/MVS",
+            "/Applications/MVS.app/Contents/Resources/MVS_SDK",
+            "/Applications/MVS.app/Contents/Frameworks",
+            "/opt/MVS",
+            "/usr/local/MVS_SDK",
+            "/usr/local/MVS",
+            f"{home}/MVS_SDK",
+            f"{home}/MVS",
+            *portable,
+        ]
+    elif os_key == "windows":
+        raw = [
+            *_discover_windows_registry_mvs_paths(),
             r"C:\Program Files (x86)\MVS",
             r"C:\Program Files\MVS",
+            r"D:\MVS",
+            r"E:\MVS",
+            r"F:\MVS",
+            r"C:\MVS",
+            r"D:\MVS_SDK",
+            r"E:\MVS_SDK",
+            r"C:\MVS_SDK",
+            r"D:\Program Files (x86)\MVS",
+            r"D:\Program Files\MVS",
+            r"E:\Program Files (x86)\MVS",
+            r"E:\Program Files\MVS",
             r"C:\Program Files (x86)\Common Files\MVS",
             r"C:\Program Files\Common Files\MVS",
             r"C:\Program Files (x86)\MvToolKit",
             r"C:\Program Files\MvToolKit",
-            r"D:\Program Files (x86)\MVS",
-            r"D:\Program Files\MVS",
+            r"D:\MvToolKit",
+            *portable,
         ]
-    return [
-        "/opt/Client",
-        "/opt/MVS",
-        "/usr/local/MVS",
-    ]
+    else:
+        raw = [
+            "/opt/MVS",
+            "/opt/Client",
+            "/usr/local/MVS",
+            f"{home}/MVS",
+            *portable,
+        ]
+    return list(dict.fromkeys(raw))
 
 
 @dataclass(frozen=True)
