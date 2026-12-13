@@ -337,8 +337,15 @@ class SDK:
         value = self.GetSDKVersion()
         parts = [(value >> shift) & 255 for shift in (24, 16, 8, 0)]
         self.version = ".".join(map(str, parts))
-        if C.sizeof(C.c_void_p) != 8 or parts[:2] != [4, 7]:
-            raise RuntimeError(f"此绑定需要 64 位 MVS SDK 4.7，当前为 {self.version}")
+        if C.sizeof(C.c_void_p) != 8 or parts[0] < 4:
+            raise RuntimeError(f"此绑定需要 64 位 MVS SDK 4.x，当前为 {self.version}")
+        if parts[:2] != [4, 7]:
+            import logging as _logging
+
+            _logging.getLogger(__name__).warning(
+                "当前 MVS SDK 版本为 %s（已校验基准为 4.7.x），将继续以 4.x 兼容模式运行。",
+                self.version,
+            )
 
     def __enter__(self):
         check(self.Initialize(), "初始化 SDK")

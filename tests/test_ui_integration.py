@@ -185,6 +185,12 @@ class UiIntegrationTests(unittest.TestCase):
         bar.cam_combo.setCurrentIndex(2)
         self.assertEqual(len(emitted), 1)
         self.assertEqual(emitted[0][0], "hikrobot:C")
+
+        # 按标定记录的左右 SN 对齐相机 A / 相机 B（静默切换，不触发重连信号）
+        ok = bar.select_preferred_stereo_serials("B", "A")
+        self.assertTrue(ok)
+        self.assertEqual(bar.current_camera_ids(), ["hikrobot:B", "hikrobot:A"])
+        self.assertEqual(len(emitted), 1)
         bar.close()
 
     def test_render_geometry_preview_supports_metric_and_cjk_without_crash(self) -> None:

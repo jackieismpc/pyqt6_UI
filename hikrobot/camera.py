@@ -136,6 +136,8 @@ def enumerate_mvs_devices() -> list[MVSDeviceInfo]:
                 raw_info=raw,
             )
         )
+    # 与标定模块 calibration/capture.py 保持一致：按序列号升序排列，避免 USB 枚举顺序波动导致左右相机颠倒
+    result.sort(key=lambda item: (item.serial_number == "", item.serial_number, item.index))
     return result
 
 

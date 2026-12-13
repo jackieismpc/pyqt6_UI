@@ -210,21 +210,54 @@ def _camera_from_section(camera: dict[str, Any], source_path: str, payload: dict
     )
 
 
+def _maybe_convert_hkcamera_payload(
+    payload: dict[str, Any],
+    file_path: Path,
+    *,
+    want_stereo: bool,
+) -> dict[str, Any]:
+    """若传入的是原始 hkcamera calibration.json，则透明转换为当前标准 schema。"""
+    if isinstance(payload.get("camera"), dict) or not isinstance(payload.get("cameras"), dict):
+        return payload
+    from calibration.export_app_params import convert_hkcamera_calibration
+
+    converted = convert_hkcamera_calibration(payload, source_path=file_path)
+    if want_stereo:
+        if converted.get("stereo_payload") is None:
+            raise ValueError(f"标定文件为单目模式，缺少双目 stereo 参数: {file_path}")
+        return converted["stereo_payload"]
+    return converted["mono_payload"]
+
+
 def load_stereo_parameters(
     path: str | Path | None = None,
     project_root: str | Path | None = None,
 ) -> StereoParameters:
-    """加载并校验双目标定 JSON（params/stereo_camera_parameters.json）。"""
+    """加载并校验双目标定 JSON（兼容 params/stereo_camera_parameters.json 与原始 calibration.json）。"""
     file_path = resolve_stereo_parameters_path(path, project_root)
     payload = json.loads(file_path.read_text(encoding="utf-8"))
     if int(payload.get("schema_version", 0)) != 1:
         raise ValueError(f"不支持的双目标定 schema_version: {payload.get('schema_version')}")
+    payload = _maybe_convert_hkcamera_payload(payload, file_path, want_stereo=True)
 
     stereo = payload.get("stereo")
     if not isinstance(stereo, dict):
         raise ValueError(f"参数文件缺少 stereo 字段，不是有效的双目标定文件: {file_path}")
 
-    left = load_camera_parameters(file_path)
+    left = _camera_from_section(payload["camera"], str(file_path), payload)
+    left_ext = _parse_extrinsics(payload)
+    if left_ext:
+        left = CameraParameters(
+            camera_matrix=left.camera_matrix,
+            distortion_coeffs=left.distortion_coeffs,
+            image_width=left.image_width,
+            image_height=left.image_height,
+            distortion_model=left.distortion_model,
+            extrinsics=left_ext,
+            reprojection_error=left.reprojection_error,
+            source_path=left.source_path,
+            payload=left.payload,
+        )
     right_section = payload.get("right_camera")
     if isinstance(right_section, dict):
         right = _camera_from_section(right_section, str(file_path), payload)
@@ -343,6 +376,7 @@ def load_camera_parameters(
     payload = json.loads(file_path.read_text(encoding="utf-8"))
     if int(payload.get("schema_version", 0)) != 1:
         raise ValueError(f"不支持的相机参数 schema_version: {payload.get('schema_version')}")
+    payload = _maybe_convert_hkcamera_payload(payload, file_path, want_stereo=False)
 
     camera = payload.get("camera")
     if not isinstance(camera, dict):

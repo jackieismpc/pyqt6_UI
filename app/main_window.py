@@ -596,6 +596,18 @@ class MainWindow(QMainWindow):
         self._cameras_scanned = True
         self._available_cameras = list(cameras)
         self.control_bar.set_cameras(self._available_cameras)
+        if self._camera_config.mode == "stereo":
+            try:
+                from calibration.export_app_params import load_active_calibration_profile
+
+                profile = load_active_calibration_profile()
+                if profile and profile.get("mode") == "stereo":
+                    self.control_bar.select_preferred_stereo_serials(
+                        profile.get("left_serial"),
+                        profile.get("right_serial"),
+                    )
+            except Exception:
+                pass
         self.control_bar.set_run_enabled(True)
         if cameras:
             self.control_bar.set_status(f"扫描完成 · 检测到 {len(cameras)} 台摄像头")
@@ -691,7 +703,7 @@ class MainWindow(QMainWindow):
         self.control_bar.set_capture_enabled(False)  # 摄像头就绪前不可拍
         trigger_mode = self.control_bar.current_trigger_mode()
         camera_label = "双相机" if len(camera_ids) == 2 else "单相机"
-        self.control_bar.set_status(f"正在打开{camera_label} · {trigger_mode}…")
+        self.control_bar.set_status(f"正在打开{camera_label}…")
         self.panel_raw.set_message("正在打开摄像头…")
         self.panel_preprocess.set_message("等待拍摄…\n可使用单相机或双相机视图做增量联合估计")
         self.panel_geometry.set_message("等待拍摄…")
@@ -748,9 +760,7 @@ class MainWindow(QMainWindow):
         if ok:
             self.control_bar.set_capture_enabled(True)
             mode = "双视图" if len(self._active_camera_ids) == 2 else "单视图"
-            trigger = self.control_bar.current_trigger_mode()
-            action = "点击「同步触发」" if trigger == "software" else "点击「拍摄」"
-            self.control_bar.set_status(f"{mode}相机就绪 · {action}采集")
+            self.control_bar.set_status(f"{mode}相机就绪 · 点击「拍摄」采集")
         else:
             # 摄像头打开失败 — worker 随后会 emit stopped
             self.control_bar.set_status("摄像头打开失败，即将退出实时模式")

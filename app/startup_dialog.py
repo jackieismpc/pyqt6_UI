@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -68,20 +69,20 @@ class StartupDialog(QDialog):
         desc.setStyleSheet("font-size: 12px; color: #86868b;")
         root.addWidget(desc)
 
-        if self._auto_profile is not None:
-            mode_label = "双目 3D" if self._auto_profile.get("mode") == "stereo" else "单目"
-            parts = [f"已自动加载最新棋盘格标定：{mode_label}"]
-            if self._auto_profile.get("baseline_mm"):
-                parts.append(f"基线 {float(self._auto_profile['baseline_mm']):.1f} mm")
-            if self._auto_profile.get("rms_px") is not None:
-                parts.append(f"RMS {float(self._auto_profile['rms_px']):.2f} px")
-            cal_banner = QLabel(" · ".join(parts))
-            cal_banner.setWordWrap(True)
-            cal_banner.setStyleSheet(
-                "font-size: 12px; color: #1b7f37; background-color: #eaf7ee; "
-                "border: 1px solid #ccebd5; border-radius: 8px; padding: 6px 10px;"
-            )
-            root.addWidget(cal_banner)
+        # 标定归档状态栏 + 一键导入按钮（免命令行切换 calibration.json）
+        cal_row = QHBoxLayout()
+        cal_row.setContentsMargins(0, 0, 0, 0)
+        cal_row.setSpacing(8)
+        self._cal_banner = QLabel("")
+        self._cal_banner.setWordWrap(True)
+        cal_row.addWidget(self._cal_banner, 1)
+        self._import_cal_btn = QPushButton("导入标定…")
+        self._import_cal_btn.setToolTip(
+            "选择棋盘格标定生成的 calibration.json，自动同步到 params/ 并切换对应单/双目模式"
+        )
+        self._import_cal_btn.clicked.connect(self._import_calibration_archive)
+        cal_row.addWidget(self._import_cal_btn)
+        root.addLayout(cal_row)
 
         form = QFormLayout()
         form.setSpacing(14)
@@ -187,6 +188,7 @@ class StartupDialog(QDialog):
         if self._initial_config is not None:
             self._apply_initial_config(self._initial_config)
         self._sync_mode_visibility()
+        self._refresh_cal_banner()
         self._refresh_sdk_status()
 
         root.addLayout(form)
@@ -221,6 +223,76 @@ class StartupDialog(QDialog):
         is_stereo = self._mode_combo.currentData() == "stereo"
         self._stereo_label.setVisible(is_stereo)
         self._stereo_widget.setVisible(is_stereo)
+
+    def _refresh_cal_banner(self) -> None:
+        if self._auto_profile is not None:
+            mode_label = "双目 3D" if self._auto_profile.get("mode") == "stereo" else "单目"
+            parts = [f"已自动加载棋盘格标定：{mode_label}"]
+            if self._auto_profile.get("baseline_mm"):
+                parts.append(f"基线 {float(self._auto_profile['baseline_mm']):.1f} mm")
+            if self._auto_profile.get("rms_px") is not None:
+                parts.append(f"RMS {float(self._auto_profile['rms_px']):.2f} px")
+            self._cal_banner.setText(" · ".join(parts))
+            self._cal_banner.setStyleSheet(
+                "font-size: 12px; color: #1b7f37; background-color: #eaf7ee; "
+                "border: 1px solid #ccebd5; border-radius: 8px; padding: 6px 10px;"
+            )
+        else:
+            self._cal_banner.setText("当前使用项目默认参数（可点击右侧导入最新棋盘格标定归档）")
+            self._cal_banner.setStyleSheet(
+                "font-size: 12px; color: #6e6e73; background-color: #ffffff; "
+                "border: 1px solid #e3e3e8; border-radius: 8px; padding: 6px 10px;"
+            )
+
+    def _populate_extrinsics_combo(self, summary: dict) -> None:
+        self._ext_combo.clear()
+        for i, ext in enumerate(summary.get("extrinsics", [])):
+            d = float(ext.get("distance_m", 0.0)) * 1000.0
+            self._ext_combo.addItem(f"外参组 {i + 1}　·　距离 ≈ {d:.0f} mm", i)
+        if self._ext_combo.count() == 0:
+            self._ext_combo.addItem("未配置外参（仅像素域）", -1)
+            self._ext_combo.setEnabled(False)
+        else:
+            self._ext_combo.setEnabled(True)
+        self._ext_combo.setCurrentIndex(0)
+
+    def _import_calibration_archive(self) -> None:
+        start_dir = str(Path(__file__).resolve().parents[1] / "data" / "calibration_results")
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "导入棋盘格标定结果 (calibration.json)",
+            start_dir if Path(start_dir).is_dir() else "",
+            "标定 JSON (*.json);;所有文件 (*)",
+        )
+        if not chosen:
+            return
+        try:
+            from calibration.export_app_params import apply_calibration_to_app
+
+            profile = apply_calibration_to_app(chosen)
+            self._auto_profile = profile
+            self._parameter_path = profile.get("parameter_path")
+            mode_idx = self._mode_combo.findData(profile["mode"])
+            if mode_idx >= 0:
+                self._mode_combo.setCurrentIndex(mode_idx)
+            if profile.get("stereo_parameter_path"):
+                self._stereo_path_edit.setText(str(profile["stereo_parameter_path"]))
+            self._sync_mode_visibility()
+            self._refresh_cal_banner()
+
+            # 刷新外参下拉列表
+            from .backend_interface import BackendInterface
+
+            temp_cfg = self.get_config()
+            summary = BackendInterface(camera_config=temp_cfg).camera_parameter_summary()
+            self._summary = summary
+            self._populate_extrinsics_combo(summary)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(
+                self,
+                "导入标定失败",
+                f"无法解析或同步所选标定文件：\n{exc}",
+            )
 
     def _browse_stereo_params(self) -> None:
         chosen, _ = QFileDialog.getOpenFileName(

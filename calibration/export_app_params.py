@@ -139,6 +139,8 @@ def convert_hkcamera_calibration(
     t_lr = np.asarray(stereo["t_right_from_left_mm"], dtype=float).reshape(3)
     baseline_mm = float(stereo.get("baseline_mm", float(np.linalg.norm(t_lr))))
     stereo_rms = float(stereo["rms_px"])
+    left_serial = str((cameras["left"].get("capture_settings") or {}).get("serial") or "")
+    right_serial = str((cameras["right"].get("capture_settings") or {}).get("serial") or "")
 
     cal_meta = {
         "generator": "hkcamera_chessboard",
@@ -148,6 +150,8 @@ def convert_hkcamera_calibration(
         "right_rms_px": float(cameras["right"]["rms_px"]),
         "stereo_rms_px": stereo_rms,
         "baseline_mm": baseline_mm,
+        "left_serial": left_serial or None,
+        "right_serial": right_serial or None,
         "workspace_kind": workspace_kind,
         "source_calibration": src_str,
         "created_at": payload.get("created_at"),
@@ -163,6 +167,8 @@ def convert_hkcamera_calibration(
             "translation_unit": "mm",
             "baseline_mm": baseline_mm,
             "reprojection_error_px": stereo_rms,
+            "left_serial": left_serial or None,
+            "right_serial": right_serial or None,
             "rectification": stereo.get("rectification"),
         },
         "calibration": cal_meta,
@@ -183,6 +189,8 @@ def convert_hkcamera_calibration(
         "stereo_payload": stereo_payload,
         "rms_px": stereo_rms,
         "baseline_mm": baseline_mm,
+        "left_serial": left_serial or None,
+        "right_serial": right_serial or None,
         "workspace_kind": workspace_kind,
     }
 
@@ -218,6 +226,8 @@ def apply_calibration_to_app(
         "source_calibration": str(resolved),
         "rms_px": converted["rms_px"],
         "baseline_mm": converted["baseline_mm"],
+        "left_serial": converted.get("left_serial"),
+        "right_serial": converted.get("right_serial"),
         "workspace_kind": converted["workspace_kind"],
         "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     }

@@ -382,3 +382,25 @@ class ControlBar(QWidget):
     def set_cameras(self, cameras: list[CameraDevice] | None):
         """更新摄像头下拉列表（用于延迟扫描后填充）。"""
         self._populate_cameras(cameras)
+
+    def select_preferred_stereo_serials(
+        self,
+        left_serial: str | None,
+        right_serial: str | None,
+    ) -> bool:
+        """按双目标定记录的左右相机 SN 自动对齐相机 A / 相机 B，避免物理顺序与标定颠倒。"""
+        if not left_serial or not right_serial:
+            return False
+        left_id = f"hikrobot:{left_serial}"
+        right_id = f"hikrobot:{right_serial}"
+        idx_l = self.cam_combo.findData(left_id)
+        idx_r = self.cam_b_combo.findData(right_id)
+        if idx_l < 0 or idx_r < 0:
+            return False
+        self._populating_cameras = True
+        try:
+            self.cam_combo.setCurrentIndex(idx_l)
+            self.cam_b_combo.setCurrentIndex(idx_r)
+        finally:
+            self._populating_cameras = False
+        return True

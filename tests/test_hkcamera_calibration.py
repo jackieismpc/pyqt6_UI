@@ -163,9 +163,11 @@ class HkCameraCalibrationTests(unittest.TestCase):
             self.assertEqual(profile["mode"], "stereo")
             self.assertIsNotNone(profile["stereo_parameter_path"])
 
-            # 后端可直接加载双目标定参数与单目兼容参数
+            # 后端可直接加载双目标定参数、单目兼容参数，以及原始 hkcamera calibration.json
             loaded_stereo = load_stereo_parameters(profile["stereo_parameter_path"])
+            loaded_raw_stereo = load_stereo_parameters(cal_dir / "calibration.json")
             self.assertAlmostEqual(loaded_stereo.baseline_m * 1000.0, stereo["baseline_mm"], places=2)
+            self.assertAlmostEqual(loaded_raw_stereo.baseline_m * 1000.0, stereo["baseline_mm"], places=2)
             np.testing.assert_allclose(
                 loaded_stereo.rotation_left_to_right,
                 np.array(stereo["R_right_from_left"]),
@@ -173,9 +175,15 @@ class HkCameraCalibrationTests(unittest.TestCase):
             )
 
             loaded_mono = load_camera_parameters(profile["parameter_path"])
+            loaded_raw_mono = load_camera_parameters(cal_dir / "calibration.json")
             self.assertEqual(loaded_mono.image_width, 960)
+            self.assertEqual(loaded_raw_mono.image_width, 960)
             self.assertEqual(len(loaded_mono.extrinsics), 1)
             self.assertGreater(loaded_mono.extrinsics[0].distance_m, 0.3)
+
+            # 验证左右相机 SN 同步导出，供实时模式自动对齐左右顺序
+            self.assertEqual(profile["left_serial"], "DA8434222")
+            self.assertEqual(profile["right_serial"], "DA8434226")
 
             # 前端启动自动加载配置无需手动选择
             cfg, active = load_default_camera_config(params_dir=params_dir)
